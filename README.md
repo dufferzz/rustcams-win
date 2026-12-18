@@ -23,19 +23,39 @@ sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-l
 sudo pacman -S gst-plugin-nvcodec
 ```
 
-Portable **AppImage** (for GitHub releases; build on Ubuntu 22.04 when possible):
+Portable **AppImage** for GitHub releases is built on Ubuntu 22.04 (glibc 2.35) so the same file runs on Manjaro and on older distros. From Windows, with Docker Desktop running:
 
-```bash
-./scripts/package-linux-appimage.sh
+```powershell
+.\scripts\build-linux-appimage.ps1
 # → dist/Citadel_CCTV-linux-x86_64.AppImage
 ```
 
-`chmod +x` the file and run it. Put `cameras.toml` next to the AppImage, pass the path as the first argument, or use `~/.config/citadel-cctv/cameras.toml`. This image is built on the local distro (glibc must be ≥ the builder’s); it is not a GitHub Actions artifact.
-
-Publish a GitHub release from this machine (tag must already exist):
+On Ubuntu 22.04 (or another Linux machine with the toolchain):
 
 ```bash
-gh release create v0.2.3 \
+./scripts/package-linux-appimage.sh
+```
+
+On Manjaro, install FUSE 2 once, then run it:
+
+```bash
+sudo pacman -S fuse2
+chmod +x Citadel_CCTV-linux-x86_64.AppImage
+./Citadel_CCTV-linux-x86_64.AppImage
+```
+
+If FUSE is not available, extract-and-run still sets `$APPIMAGE` so the in-app updater works:
+
+```bash
+APPIMAGE_EXTRACT_AND_RUN=1 ./Citadel_CCTV-linux-x86_64.AppImage
+```
+
+Put `cameras.toml` next to the AppImage, pass the path as the first argument, or use `~/.config/citadel-cctv/cameras.toml`. Do not build the release image on Manjaro itself — that glibc is too new for Ubuntu 22.04. This image is not a GitHub Actions artifact.
+
+Publish a GitHub release (tag must already exist):
+
+```bash
+gh release create v0.3.12 \
   dist/Citadel_CCTV-linux-x86_64.AppImage \
   dist/Citadel_CCTV-linux-x86_64.AppImage.sha256
 ```
@@ -273,7 +293,7 @@ Deep dive: [docs/streaming.md](docs/streaming.md).
 | Fit mode | Settings — Contain / Cover / Fill |
 | HD | Toolbar toggle — main `…01` / `101` vs sub `…02` / `102` (1 / 2 / 2×2 only; denser grids force sub) |
 | Assign camera | Drag from left list onto a cell, or click a list camera to replace the selected cell |
-| Select camera | Click a cell (or the library) — green border if PTZ, red if not; D-pad moves this on the grid; Cross/X confirms (camera fullscreen) |
+| Select camera | Click a cell (or the library) — green border if PTZ, red if not. D-pad or arrow keys move this on the grid. Down from the last row opens the next view that has cameras (same column, first row); Up from the first row opens the previous. Cross/X confirms (camera fullscreen) |
 | Reorder | Drag a cell onto another cell (swap) |
 | Clear cell | Right-click, then confirm |
 | Fullscreen | Double-click / Cross(X) / `Esc` / right-click — switches that cam to **direct main** RTSP; keeps PTZ on that cam |
@@ -285,12 +305,12 @@ Deep dive: [docs/streaming.md](docs/streaming.md).
 | Second window | 🖵 toolbar — auxiliary window for another monitor; click a cell to select (one camera / PTZ target at a time) |
 | Debug | Settings → Diagnostics — perf overlay + stream decode metrics; status bar while open |
 | Log | Settings → Diagnostics — in-app log console (Windows release builds hide the OS console) |
-| PTZ pan / tilt | Sidebar pad (including diagonals) or arrow keys (**selected camera**) |
+| PTZ pan / tilt | Sidebar pad (including diagonals), or arrow keys while that camera is fullscreen |
 | PTZ zoom | Sidebar `−` / `+`, or `=` / `+` / PageUp in; `-` / PageDown out |
 | PTZ focus | Sidebar **F−** / **F+**, DualShock L1/R1, or `,` / `.` |
 | PTZ home | Sidebar `H` |
 | PTZ park action | Sidebar **Park On/Off** — idle return to preset/patrol (NVR `PTZCtrlProxy` `parkaction`); click to toggle |
-| PTZ (DualShock 4) | Left stick pan/tilt (D-pad too in camera fullscreen); L2/R2 zoom; L1/R1 focus; D-pad on grid moves selection; Cross/X = select (camera fullscreen); Triangle = back from camera FS, or toggle OS fullscreen on the grid; Square = patrol 1 |
+| PTZ (DualShock 4) | Left stick pan/tilt (D-pad too in camera fullscreen); L2/R2 zoom; L1/R1 focus; D-pad on the grid moves selection and steps into the next or previous camera view past the last or first row; Cross/X = select (camera fullscreen); Triangle = back from camera FS, or toggle OS fullscreen on the grid; Square = patrol 1 |
 
 With **`[nvr]`**, video still comes from the NVR. PTZ uses the NVR
 (`PUT /ISAPI/ContentMgmt/PTZCtrlProxy/channels/{channel}/continuous`) and
@@ -309,7 +329,7 @@ grid panes cap size/fps by layout. Exit fullscreen returns to the NVR substream 
 
 - Only cameras in the active view are decoded. With **D3D11 plugins present**, 1×1 and camera-fullscreen stop off-screen streams to save CPU/GPU; otherwise fullscreen keeps the rest running so exit is instant.
 - Prefer substreams (`stream = "sub"`, `/…02`) for grid viewing.
-- Dense grids (3×3+) always use substreams and a moderate decode width (e.g. 5×5 → 352 px) so OSD timestamps stay readable; **HD** (main stream) is only available on 1×1 / 2×2 and fullscreen.
+- Dense grids (3×3+) always use substreams and a moderate decode width (e.g. 5×5 → 352 px, 6×5 → 288 px) so OSD timestamps stay readable; **HD** (main stream) is only available on 1×1 / 2×2 and fullscreen.
 - Default RTSP transport is **UDP** (LAN-friendly) unless you set `protocols` in config. On failure, reconnects alternate to **TCP** when protocols are not pinned. Some Hikvision cams return SETUP **500** with TCP interleaved — pin `protocols = "udp"` in `cameras.toml` if needed.
 - Default video decode is **software** (`avdec_*`). Use `RUSTCAMS_DECODE=hw` for DXVA (Windows) or V4L2 (Raspberry Pi); compare hitch with `stutter-stats.log` (`gap_ms`).
 - Opening many streams to one camera IP can hit its concurrent-session limit; use fewer slots or substreams only.

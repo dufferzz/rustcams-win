@@ -284,6 +284,7 @@ pub struct ViewerApp {
     decode_3x3: i32,
     decode_4x4: i32,
     decode_5x5: i32,
+    decode_6x5: i32,
     decode_6x6: i32,
     decode_backend: crate::gst_link::DecodeBackend,
     /// Second monitor window (same process, shared selection / PTZ).
@@ -514,6 +515,7 @@ impl ViewerApp {
             decode_3x3: settings::clamp_decode_width(ui_prefs.decode_3x3),
             decode_4x4: settings::clamp_decode_width(ui_prefs.decode_4x4),
             decode_5x5: settings::clamp_decode_width(ui_prefs.decode_5x5),
+            decode_6x5: settings::clamp_decode_width(ui_prefs.decode_6x5),
             decode_6x6: settings::clamp_decode_width(ui_prefs.decode_6x6),
             decode_backend: ui_prefs.decode_backend,
             aux_open: false,
@@ -1129,6 +1131,7 @@ impl ViewerApp {
             Layout::Grid3 => (self.decode_3x3, 15, StreamType::Sub),
             Layout::Grid4 => (self.decode_4x4, 15, StreamType::Sub),
             Layout::Grid5 => (self.decode_5x5, 15, StreamType::Sub),
+            Layout::Grid6x5 => (self.decode_6x5, 15, StreamType::Sub),
             Layout::Grid6 => (self.decode_6x6, 15, StreamType::Sub),
         }
     }
@@ -1242,12 +1245,12 @@ impl ViewerApp {
         let dense = {
             let main_dense = matches!(
                 self.active_layout(),
-                Layout::Grid3 | Layout::Grid4 | Layout::Grid5 | Layout::Grid6
+                Layout::Grid3 | Layout::Grid4 | Layout::Grid5 | Layout::Grid6x5 | Layout::Grid6
             );
             let aux_dense = self.aux_open
                 && matches!(
                     self.views.view(self.aux_view).layout,
-                    Layout::Grid3 | Layout::Grid4 | Layout::Grid5 | Layout::Grid6
+                    Layout::Grid3 | Layout::Grid4 | Layout::Grid5 | Layout::Grid6x5 | Layout::Grid6
                 );
             main_dense || aux_dense
         };

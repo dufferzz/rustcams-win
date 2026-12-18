@@ -2,6 +2,7 @@
 /dist/
 /.cross/
 /.deps/
+/scripts/.package-linux-appimage.lf.sh
 cameras.toml
 views.toml
 ui.toml

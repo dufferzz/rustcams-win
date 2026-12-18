@@ -94,6 +94,8 @@ pub struct UiPrefs {
     pub decode_4x4: i32,
     #[serde(default = "default_w5")]
     pub decode_5x5: i32,
+    #[serde(default = "default_w6x5")]
+    pub decode_6x5: i32,
     #[serde(default = "default_w6")]
     pub decode_6x6: i32,
     /// software | nvdec | hardware. `RUSTCAMS_DECODE` overrides when set.
@@ -189,6 +191,10 @@ pub fn default_w4() -> i32 {
 pub fn default_w5() -> i32 {
     352
 }
+/// Same column count as 6×6, so the same long-edge budget.
+pub fn default_w6x5() -> i32 {
+    288
+}
 pub fn default_w6() -> i32 {
     288
 }
@@ -223,6 +229,7 @@ impl Default for UiPrefs {
             decode_3x3: default_w3(),
             decode_4x4: default_w4(),
             decode_5x5: default_w5(),
+            decode_6x5: default_w6x5(),
             decode_6x6: default_w6(),
             decode_backend: crate::gst_link::DecodeBackend::Software,
             audio_enabled: false,
@@ -380,6 +387,7 @@ impl ViewerApp {
             decode_3x3: self.decode_3x3,
             decode_4x4: self.decode_4x4,
             decode_5x5: self.decode_5x5,
+            decode_6x5: self.decode_6x5,
             decode_6x6: self.decode_6x6,
             decode_backend: self.decode_backend,
             audio_enabled: self.audio_enabled,
@@ -1057,6 +1065,7 @@ impl ViewerApp {
                 wchg |= decode_slider(ui, "3×3", &mut self.decode_3x3);
                 wchg |= decode_slider(ui, "4×4", &mut self.decode_4x4);
                 wchg |= decode_slider(ui, "5×5", &mut self.decode_5x5);
+                wchg |= decode_slider(ui, "6×5", &mut self.decode_6x5);
                 wchg |= decode_slider(ui, "6×6", &mut self.decode_6x6);
                 if wchg {
                     save_ui = true;
@@ -1158,6 +1167,7 @@ impl ViewerApp {
                     self.decode_3x3 = default_w3();
                     self.decode_4x4 = default_w4();
                     self.decode_5x5 = default_w5();
+                    self.decode_6x5 = default_w6x5();
                     self.decode_6x6 = default_w6();
                     save_ui = true;
                 }

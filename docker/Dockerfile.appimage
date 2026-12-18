@@ -1,0 +1,45 @@
+# Ubuntu 22.04 toolchain for the Citadel CCTV x86_64 AppImage (glibc 2.35).
+# Source is mounted at /src by scripts/build-linux-appimage.ps1; this image
+# does not copy the repo. The resulting AppImage runs on Manjaro (newer glibc)
+# and on Ubuntu 22.04.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/root/.cargo/bin:${PATH}" \
+    CARGO_PROFILE=dist \
+    CARGO_TARGET_DIR=/tmp/target
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        file \
+        git \
+        gstreamer1.0-libav \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-base \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-tools \
+        libasound2-dev \
+        libegl1-mesa-dev \
+        libfuse2 \
+        libgl1-mesa-dev \
+        libgstreamer-plugins-base1.0-dev \
+        libgstreamer1.0-dev \
+        libwayland-dev \
+        libx11-dev \
+        libxcb1-dev \
+        libxcursor-dev \
+        libxi-dev \
+        libxkbcommon-dev \
+        libxrandr-dev \
+        patchelf \
+        pkg-config \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+
+WORKDIR /src
+CMD ["bash", "./scripts/package-linux-appimage.sh"]

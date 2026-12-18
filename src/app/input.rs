@@ -39,18 +39,24 @@ impl ViewerApp {
     pub(super) fn handle_ptz_input(&mut self, ctx: &egui::Context) {
         let (mut pan, mut tilt, mut zoom, mut focus) = (0i32, 0i32, 0i32, 0i32);
 
+        // Arrow keys pan/tilt only while a camera is fullscreen on this window.
+        // On the grid they move selection (same as the D-pad).
+        let main_arrows_ptz =
+            self.main_focused && self.fullscreen_slot.is_some() && !ctx.wants_keyboard_input();
         ctx.input(|i| {
-            if i.key_down(egui::Key::ArrowLeft) {
-                pan -= PTZ_MOVE_SPEED;
-            }
-            if i.key_down(egui::Key::ArrowRight) {
-                pan += PTZ_MOVE_SPEED;
-            }
-            if i.key_down(egui::Key::ArrowUp) {
-                tilt += PTZ_MOVE_SPEED;
-            }
-            if i.key_down(egui::Key::ArrowDown) {
-                tilt -= PTZ_MOVE_SPEED;
+            if main_arrows_ptz {
+                if i.key_down(egui::Key::ArrowLeft) {
+                    pan -= PTZ_MOVE_SPEED;
+                }
+                if i.key_down(egui::Key::ArrowRight) {
+                    pan += PTZ_MOVE_SPEED;
+                }
+                if i.key_down(egui::Key::ArrowUp) {
+                    tilt += PTZ_MOVE_SPEED;
+                }
+                if i.key_down(egui::Key::ArrowDown) {
+                    tilt -= PTZ_MOVE_SPEED;
+                }
             }
             // Zoom: =/+ / PageUp in; - / PageDown out.
             if i.key_down(egui::Key::Equals)
@@ -174,6 +180,9 @@ impl ViewerApp {
             self.move_pad_focus(dpad.0 as i32, dpad.1 as i32, on_aux);
         }
         self.last_dpad = dpad;
+        if on_grid && self.main_focused && !on_aux {
+            self.handle_keyboard_grid_nav(ctx, false);
+        }
 
         if triangle && !self.last_triangle {
             if on_aux {
@@ -272,6 +281,52 @@ impl ViewerApp {
         *slot = Some(idx.min(n - 1));
     }
 
+    pub(super) fn handle_keyboard_grid_nav(&mut self, ctx: &egui::Context, aux: bool) {
+        if self.keyboard_grid_nav_blocked(ctx) {
+            return;
+        }
+        let cam_fs = if aux {
+            self.aux_fullscreen_slot.is_some()
+        } else {
+            self.fullscreen_slot.is_some()
+        };
+        if cam_fs {
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (dx, dy) = ctx.input(|i| {
+            let mut dx = 0i32;
+            let mut dy = 0i32;
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                dx -= 1;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                dx += 1;
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                dy -= 1;
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                dy += 1;
+            }
+            (dx, dy)
+        });
+        if dx != 0 || dy != 0 {
+            self.move_pad_focus(dx, dy, aux);
+        }
+    }
+
+    fn keyboard_grid_nav_blocked(&self, ctx: &egui::Context) -> bool {
+        self.show_settings
+            || self.show_rename
+            || self.library_renaming.is_some()
+            || self.pending_gate_confirm
+            || self.pending_clear_slot.is_some()
+            || ctx.memory(|m| m.any_popup_open())
+    }
+
     fn move_pad_focus(&mut self, dx: i32, dy: i32, aux: bool) {
         if aux {
             self.ensure_aux_pad_focus();
@@ -298,7 +353,14 @@ impl ViewerApp {
             return;
         };
         let col = (idx as i32 % cols + dx).rem_euclid(cols);
-        let row = (idx as i32 / cols + dy).rem_euclid(rows);
+        let next_row = idx as i32 / cols + dy;
+        if dy != 0 && (next_row < 0 || next_row >= rows) {
+            let dir = if next_row >= rows { 1 } else { -1 };
+            if self.step_to_adjacent_view(aux, dir, col) {
+                return;
+            }
+        }
+        let row = next_row.rem_euclid(rows);
         let next = (row * cols + col) as usize;
         if aux {
             self.aux_pad_focus_slot = Some(next);
@@ -308,6 +370,76 @@ impl ViewerApp {
         if let Some(id) = self.views.view(view_idx).slots.get(next).cloned().flatten() {
             self.select_camera(&id);
         }
+    }
+
+    /// Next view in `dir` (+1 down / -1 up) that actually has a camera slotted.
+    fn adjacent_filled_view(&self, from: usize, dir: i32) -> Option<usize> {
+        let n = self.views.views.len() as i32;
+        if n == 0 || dir == 0 {
+            return None;
+        }
+        let mut i = from as i32;
+        loop {
+            i += dir;
+            if i < 0 || i >= n {
+                return None;
+            }
+            let idx = i as usize;
+            if self.views.views[idx]
+                .slots
+                .iter()
+                .any(|slot| slot.is_some())
+            {
+                return Some(idx);
+            }
+        }
+    }
+
+    /// Walk off the top or bottom of the grid into the neighboring camera view.
+    /// Lands on the same column of the first row (down) or last row (up).
+    fn step_to_adjacent_view(&mut self, aux: bool, dir: i32, col: i32) -> bool {
+        let current = if aux {
+            self.aux_view
+        } else {
+            self.views.active
+        };
+        let Some(next_idx) = self.adjacent_filled_view(current, dir) else {
+            return false;
+        };
+        if aux {
+            self.aux_view = next_idx;
+            self.aux_fullscreen_slot = None;
+        } else {
+            self.views.active = next_idx;
+            self.exit_fullscreen();
+        }
+        let layout = self.views.view(next_idx).layout;
+        let cols = (layout.cols().max(1)) as i32;
+        let rows = (layout.rows().max(1)) as i32;
+        let col = col.rem_euclid(cols);
+        let row = if dir > 0 { 0 } else { rows - 1 };
+        let n = self.views.view(next_idx).slots.len();
+        self.save_ui_prefs();
+        if n == 0 {
+            return true;
+        }
+        let slot = ((row * cols + col) as usize).min(n - 1);
+        if aux {
+            self.aux_pad_focus_slot = Some(slot);
+        } else {
+            self.pad_focus_slot = Some(slot);
+        }
+        if let Some(id) = self
+            .views
+            .view(next_idx)
+            .slots
+            .get(slot)
+            .cloned()
+            .flatten()
+        {
+            self.select_camera(&id);
+        }
+        true
     }
 
     pub(super) fn controller_readout(&self) -> Option<ControllerReadout> {

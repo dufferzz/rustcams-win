@@ -142,6 +142,7 @@ impl ViewerApp {
                         Layout::Grid3 => "3×3 grid",
                         Layout::Grid4 => "4×4 grid",
                         Layout::Grid5 => "5×5 grid",
+                        Layout::Grid6x5 => "6×5 grid",
                         Layout::Grid6 => "6×6 grid",
                     })
                     .clicked()
@@ -1842,6 +1843,9 @@ impl ViewerApp {
 
                 self.draw_clear_slot_dialog(ctx);
                 self.draw_gate_confirm_dialog(ctx);
+                if self.aux_focused {
+                    self.handle_keyboard_grid_nav(ctx, true);
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             },
         );

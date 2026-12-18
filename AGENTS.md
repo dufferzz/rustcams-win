@@ -67,13 +67,22 @@ When changing the pipeline, update:
 
 ## Linux AppImage (GitHub release)
 
+From Windows (Docker Desktop running; Ubuntu 22.04 image, glibc 2.35, `dist` profile):
+
+```powershell
+.\scripts\build-linux-appimage.ps1
+# → dist/Citadel_CCTV-linux-x86_64.AppImage
+```
+
+On Linux:
+
 ```bash
 ./scripts/package-linux-appimage.sh
 # → dist/Citadel_CCTV-linux-x86_64.AppImage   (on x86_64; dist profile)
 # → dist/Citadel_CCTV-linux-aarch64.AppImage  (on Pi; release profile)
 ```
 
-x86_64 shipping uses the **dist** profile; package on Ubuntu 22.04 when possible, then `gh release create` with the files under `dist/`. There is no GitHub Actions release job. Config: `cameras.toml` beside the AppImage or `~/.config/citadel-cctv/`.
+x86_64 shipping uses the **dist** profile inside Ubuntu 22.04 so the AppImage runs on Manjaro. Manjaro needs `fuse2` (`sudo pacman -S fuse2`), or `APPIMAGE_EXTRACT_AND_RUN=1`. Do not build the release image on Manjaro (glibc would be too new). Then `gh release create` with the AppImage and `.sha256` under `dist/`. There is no GitHub Actions release job. Config: `cameras.toml` beside the AppImage or `~/.config/citadel-cctv/`.
 
 ## Raspberry Pi 4 (64-bit, SSH)
 

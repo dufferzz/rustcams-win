@@ -7,6 +7,8 @@ pub enum Layout {
     Grid3,
     Grid4,
     Grid5,
+    /// 6 columns × 5 rows (30 cells).
+    Grid6x5,
     Grid6,
 }
 
@@ -19,6 +21,7 @@ impl Layout {
             Self::Grid3,
             Self::Grid4,
             Self::Grid5,
+            Self::Grid6x5,
             Self::Grid6,
         ]
     }
@@ -30,6 +33,7 @@ impl Layout {
             "2x2" => Self::Grid2,
             "4x4" => Self::Grid4,
             "5x5" => Self::Grid5,
+            "6x5" => Self::Grid6x5,
             "6x6" => Self::Grid6,
             _ => Self::Grid3,
         }
@@ -43,6 +47,7 @@ impl Layout {
             Self::Grid3 => "3x3",
             Self::Grid4 => "4x4",
             Self::Grid5 => "5x5",
+            Self::Grid6x5 => "6x5",
             Self::Grid6 => "6x6",
         }
     }
@@ -55,6 +60,7 @@ impl Layout {
             Self::Grid3 => "3×3",
             Self::Grid4 => "4×4",
             Self::Grid5 => "5×5",
+            Self::Grid6x5 => "6×5",
             Self::Grid6 => "6×6",
         }
     }
@@ -66,7 +72,7 @@ impl Layout {
             Self::Grid3 => 3,
             Self::Grid4 => 4,
             Self::Grid5 => 5,
-            Self::Grid6 => 6,
+            Self::Grid6x5 | Self::Grid6 => 6,
         }
     }
 
@@ -76,7 +82,7 @@ impl Layout {
             Self::Two | Self::Grid2 => 2,
             Self::Grid3 => 3,
             Self::Grid4 => 4,
-            Self::Grid5 => 5,
+            Self::Grid5 | Self::Grid6x5 => 5,
             Self::Grid6 => 6,
         }
     }

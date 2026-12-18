@@ -126,6 +126,7 @@ Built in `ViewerApp::desired_streams()` (`app/mod.rs`):
 | 3×3 | 480 @ 15 | **Sub only** |
 | 4×4 | 400 @ 15 | **Sub only** |
 | 5×5 | 352 @ 15 | **Sub only** |
+| 6×5 | 288 @ 15 | **Sub only** |
 | 6×6 | 288 @ 15 | **Sub only** |
 
 These are the **defaults**. Settings → **Grid decode width** (saved in `ui.toml`) overrides `max_width` per layout.
@@ -250,7 +251,7 @@ Handoff is lock + atomics only: appsink writes the latest frame; UI clones the `
 2. Prefer `Arc::try_unwrap` so RGBA ownership moves into the `ColorImage` without cloning; otherwise clone pixels.
 3. Transmute RGBA → `Color32` (opaque) → `ColorImage`.
 4. `TextureHandle::set` or `ctx.load_texture`.
-5. Dense grids (3×3–6×6) use `TextureOptions::NEAREST`; others use `LINEAR`.
+5. Dense grids (3×3 through 6×6, including 6×5) use `TextureOptions::NEAREST`; others use `LINEAR`.
 6. Upload every tile that has a newer frame (uploads are cheap relative to decode).
 7. `paint_cell_contents` / `draw_grid` draw with `painter.image()` and fit mode Contain / Cover / Fill.
 
@@ -302,7 +303,7 @@ Errors are shortened for the UI (`short_error` maps common RTSP/auth failures). 
 
 | Piece | Role |
 |-------|------|
-| `Layout` | 1, 2 (stacked), 2×2 … 6×6 (`layout.rs`) |
+| `Layout` | 1, 2 (stacked), 2×2 … 6×6, plus 6×5 (`layout.rs`) |
 | `View.slots` | Which camera id sits in which cell (`views.toml`) |
 | Active view only | Only that view’s slotted cameras are requested |
 | Fullscreen | Double-click / Cross(X) → higher tier (+ direct URL when available); Esc / right-click / Triangle exits |

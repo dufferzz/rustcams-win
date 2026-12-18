@@ -181,7 +181,9 @@ mkdir -p "$APPDIR/usr/bin" \
 
 cp "$BIN" "$APPDIR/usr/bin/rustcams"
 chmod +x "$APPDIR/usr/bin/rustcams"
-cp "$ROOT/pack/linux/citadel-cctv.desktop" "$APPDIR/citadel-cctv.desktop"
+# Windows checkouts store the desktop file as CRLF. A trailing CR on Icon=
+# makes linuxdeploy look for "citadel-cctv\r" and fail to find the icon.
+sed 's/\r$//' "$ROOT/pack/linux/citadel-cctv.desktop" > "$APPDIR/citadel-cctv.desktop"
 cp "$ROOT/assets/icon.png" "$APPDIR/citadel-cctv.png"
 cp "$ROOT/cameras.example.toml" "$APPDIR/usr/share/citadel-cctv/cameras.example.toml"
 
