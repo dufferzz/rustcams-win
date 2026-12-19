@@ -14,13 +14,31 @@ use crate::gst_link::DecodeBackend;
 use crate::redact::{redact_secrets, redact_url};
 
 #[derive(Clone)]
+pub enum FramePixels {
+    /// Opaque RGBA (alpha = 255). Owned so the UI can take and upload without an
+    /// extra pixel copy when this Arc is unique.
+    Rgba(Vec<u8>),
+    /// NVDEC CUDA RGBA buffer. The UI copies this into an OpenGL texture.
+    Cuda {
+        buffer: gst::Buffer,
+        caps: gst::Caps,
+    },
+}
+
+#[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    /// Opaque RGBA (alpha = 255). Owned so the UI can take and upload without an
-    /// extra pixel copy when this Arc is unique.
-    pub rgba: Vec<u8>,
+    pub pixels: FramePixels,
     pub seq: u64,
+}
+
+impl VideoFrame {
+    pub fn rgba_bytes(&self) -> u64 {
+        (self.width as u64)
+            .saturating_mul(self.height as u64)
+            .saturating_mul(4)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -173,8 +191,6 @@ struct SlotState {
 pub struct StreamManager {
     slots: HashMap<String, SlotState>,
     seq: Arc<AtomicU64>,
-    /// True when D3D11 convert/scale/download plugins are present (HW decode path).
-    d3d11_available: bool,
 }
 
 impl StreamManager {
@@ -187,17 +203,10 @@ impl StreamManager {
         );
         crate::gst_env::prefer_hardware_decoders();
         crate::gst_env::log_decoder_availability();
-        let d3d11_available = crate::gst_env::d3d11_postproc_available();
         Ok(Self {
             slots: HashMap::new(),
             seq: Arc::new(AtomicU64::new(1)),
-            d3d11_available,
         })
-    }
-
-    /// Whether the D3D11 post-process / HW decode path is available.
-    pub fn d3d11_available(&self) -> bool {
-        self.d3d11_available
     }
 
     pub fn sync_active(&mut self, desired: &[StreamRequest]) {
@@ -588,6 +597,7 @@ fn try_explicit_link(
     camera_id: &str,
     link_once: &Arc<AtomicBool>,
     decode: DecodeBackend,
+    keep_cuda: bool,
 ) {
     if link_once.swap(true, Ordering::AcqRel) {
         return;
@@ -609,6 +619,7 @@ fn try_explicit_link(
         decoder_name_out,
         decode,
         camera_id,
+        keep_cuda,
     ) {
         warn!(
             camera = %camera_id,
@@ -696,33 +707,11 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
 
     // No videorate: live PTS/DISCONT around IDR made it clump frames (gap_ms
     // 300–900 while out≈15). FPS is already limited by substream/tier + appsink drop.
-    let convert = gst::ElementFactory::make("videoconvert")
-        .name("convert")
-        .property_from_str("n-threads", "0")
-        .property("qos", false)
-        .build()
-        .context("create videoconvert")?;
-
-    let scale = gst::ElementFactory::make("videoscale")
-        .name("scale")
-        .property_from_str("method", scale_method)
-        .property("add-borders", false)
-        .property("qos", false)
-        .build()
-        .context("create videoscale")?;
-
-    let caps = gst::ElementFactory::make("capsfilter")
-        .name("caps")
-        .property(
-            "caps",
-            gst::Caps::builder("video/x-raw")
-                .field("format", "RGBA")
-                .field("width", gst::IntRange::<i32>::new(1, max_width))
-                .field("height", gst::IntRange::<i32>::new(1, max_height))
-                .build(),
-        )
-        .build()
-        .context("create capsfilter")?;
+    // NVDEC GPU display keeps CUDA frames through appsink. Other backends still
+    // convert/scale on the CPU and deliver system RGBA.
+    let keep_cuda = slot.decode == DecodeBackend::Nvdec
+        && crate::cuda_gl::enabled()
+        && crate::gst_env::cuda_gpu_scale_available();
 
     let sink = gst::ElementFactory::make("appsink")
         .name("sink")
@@ -735,9 +724,42 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
         .build()
         .context("create appsink")?;
 
-    pipeline.add_many([&src, &queue, &convert, &scale, &caps, &sink])?;
-    gst::Element::link_many([&queue, &convert, &scale, &caps, &sink])
-        .context("link queue → appsink")?;
+    if keep_cuda {
+        pipeline.add_many([&src, &queue, &sink])?;
+        queue.link(&sink).context("link queue → appsink")?;
+    } else {
+        let convert = gst::ElementFactory::make("videoconvert")
+            .name("convert")
+            .property_from_str("n-threads", "0")
+            .property("qos", false)
+            .build()
+            .context("create videoconvert")?;
+
+        let scale = gst::ElementFactory::make("videoscale")
+            .name("scale")
+            .property_from_str("method", scale_method)
+            .property("add-borders", false)
+            .property("qos", false)
+            .build()
+            .context("create videoscale")?;
+
+        let caps = gst::ElementFactory::make("capsfilter")
+            .name("caps")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("format", "RGBA")
+                    .field("width", gst::IntRange::<i32>::new(1, max_width))
+                    .field("height", gst::IntRange::<i32>::new(1, max_height))
+                    .build(),
+            )
+            .build()
+            .context("create capsfilter")?;
+
+        pipeline.add_many([&src, &queue, &convert, &scale, &caps, &sink])?;
+        gst::Element::link_many([&queue, &convert, &scale, &caps, &sink])
+            .context("link queue → appsink")?;
+    }
 
     // Drop mid-GOP / corrupt buffers as early as possible (before convert), so
     // appsink never uploads green flash frames after connect/reconnect.
@@ -774,6 +796,7 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
     let cam_for_link = slot.camera_id.clone();
     let link_once = Arc::new(AtomicBool::new(false));
     let decode_link = slot.decode;
+    let keep_cuda_link = keep_cuda;
     src.connect_pad_added(move |_src, pad| {
         if let Some(caps) = pad.current_caps() {
             if crate::gst_link::is_audio_caps(&caps) {
@@ -799,6 +822,7 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
                     &cam_for_link,
                     &link_once,
                     decode_link,
+                    keep_cuda_link,
                 );
             });
             return;
@@ -813,6 +837,7 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
             &cam_for_link,
             &link_once,
             decode_link,
+            keep_cuda_link,
         );
     });
 
@@ -852,23 +877,38 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
                 let info = gstreamer_video::VideoInfo::from_caps(caps)
                     .map_err(|_| gst::FlowError::Error)?;
                 let t0 = Instant::now();
-                // Avoid an extra full-buffer copy before reading plane data.
-                let frame = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
-                    .map_err(|_| gst::FlowError::Error)?;
-                let width = frame.width();
-                let height = frame.height();
-                let src = frame.plane_data(0).map_err(|_| gst::FlowError::Error)?;
-                let stride = frame.plane_stride()[0] as usize;
-                let row_bytes = (width as usize).saturating_mul(4);
-                let rgba = copy_rgba_plane(src, stride, row_bytes, height as usize)
-                    .ok_or(gst::FlowError::Error)?;
+                let width = info.width();
+                let height = info.height();
+                let (pixels, bytes) = if crate::cuda_gl::caps_are_cuda(caps) {
+                    // Keep the CUDA buffer alive; the UI thread copies it to GL.
+                    (
+                        FramePixels::Cuda {
+                            buffer: buffer.to_owned(),
+                            caps: caps.to_owned(),
+                        },
+                        (width as u64)
+                            .saturating_mul(height as u64)
+                            .saturating_mul(4),
+                    )
+                } else {
+                    // Avoid an extra full-buffer copy before reading plane data.
+                    let frame =
+                        gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+                            .map_err(|_| gst::FlowError::Error)?;
+                    let src = frame.plane_data(0).map_err(|_| gst::FlowError::Error)?;
+                    let stride = frame.plane_stride()[0] as usize;
+                    let row_bytes = (width as usize).saturating_mul(4);
+                    let rgba = copy_rgba_plane(src, stride, row_bytes, height as usize)
+                        .ok_or(gst::FlowError::Error)?;
+                    let bytes = rgba.len() as u64;
+                    (FramePixels::Rgba(rgba), bytes)
+                };
                 let copy_ns = t0.elapsed().as_nanos() as u64;
-                let bytes = rgba.len() as u64;
                 let seq_n = seq.fetch_add(1, Ordering::Relaxed);
                 let shared = Arc::new(VideoFrame {
                     width,
                     height,
-                    rgba,
+                    pixels,
                     seq: seq_n,
                 });
                 {

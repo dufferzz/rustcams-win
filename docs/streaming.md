@@ -2,7 +2,7 @@
 
 How Citadel CCTV (rustcams) takes an RTSP camera from config to pixels on screen.
 
-Video is **RTSP only**. HTTP is used for Hikvision NVR discovery (ISAPI), PTZ, and optional gate/door open (`PUT /ISAPI/AccessControl/RemoteControl/door/{id}`), not for media. The UI is **eframe/egui + glow (OpenGL)** — frames are CPU RGBA uploaded as egui textures, not shared GPU surfaces with the decoder.
+Video is **RTSP only**. HTTP is used for Hikvision NVR discovery (ISAPI), PTZ, and optional gate/door open (`PUT /ISAPI/AccessControl/RemoteControl/door/{id}`), not for media. The UI is **eframe/egui + glow (OpenGL)**. In **NVDEC** mode, frames stay on the GPU through display when CUDA–GL interop is available. Software and Auto hardware still upload CPU RGBA as egui textures.
 
 ---
 
@@ -17,12 +17,13 @@ StreamManager::sync_active()   (start / stop / reconnect pipelines)
       ↓
 Per camera GStreamer pipeline:
   rtspsrc → rtph26xdepay → h26xparse → decoder
-    → [optional D3D11 postproc when HW decode]
-    → queue → videoconvert → videoscale → capsfilter(RGBA) → appsink
+    → [optional CUDA / D3D11 postproc when HW decode]
+    → NVDEC GPU display: queue → appsink (CUDA RGBA)
+    → otherwise: queue → videoconvert → videoscale → capsfilter(RGBA) → appsink
       ↓
-appsink callback: keyframe gate → copy RGBA → latest-frame ring
+appsink callback: keyframe gate → keep CUDA buffer, or copy RGBA → latest-frame ring
       ↓
-UI thread (~16 ms): frame_if_newer → ColorImage → TextureHandle
+UI thread (~16 ms): CUDA → GL texture, or ColorImage → TextureHandle
       ↓
 paint grid / fullscreen cell → egui painter.image()
 ```
@@ -78,7 +79,7 @@ Each `[[cameras]]` entry supplies `url = "rtsp://..."`. Resolve produces a `Came
 
    Stream digits: `1` = main, `2` = sub, `3` = third (`nvr::build_rtsp_url`).
 
-4. Fullscreen may switch to `direct_url` (camera LAN main stream) when available.
+4. Fullscreen keeps the grid/substream pipeline and opens a second HD stream, preferring `direct_url` (camera LAN main stream) when available.
 5. PTZ in NVR mode `PUT`s `/ISAPI/ContentMgmt/PTZCtrlProxy/channels/{InputProxy id}/continuous` (same as Hikvision’s NVR proxy). Park On/Off uses `GET`/`PUT` `…/parkaction` on that same proxy (camera `PTZCtrl` only if the proxy call fails). Direct mode uses camera `http://{cam}:80/ISAPI/PTZCtrl/…`. The worker re-sends the continuous XML about every 400 ms while the stick/pad is held (Hikvision expires a move in ~1 s). Manual focus is `PUT /ISAPI/System/Video/inputs/channels/{ch}/focus` (`FocusData`), not the continuous PTZ XML.
 
 ### Stream digit rewriting
@@ -111,15 +112,15 @@ Built in `ViewerApp::desired_streams()` (`app/mod.rs`):
 ### Which cameras get pipelines
 
 - Normally: every slotted camera in the **active view**.
-- **Solo decode** (D3D11 available + 1×1 layout or camera fullscreen): only visible camera(s), so off-screen streams stop and free GPU/CPU.
-- Without solo mode, the whole view keeps decoding so leaving fullscreen is instant.
+- **Background streams** (Settings → Display, default **on**): camera fullscreen keeps the rest of the grid decoding, so leaving fullscreen is instant.
+- The selected camera’s grid/substream also stays up in fullscreen. HD is a second pipeline (`{camera}#fullscreen`). Exit drops only that HD stream.
+- With background streams **off**, 1×1 layout or camera fullscreen decode only the visible camera(s); hidden streams stop and reconnect on exit. The selected camera’s substream still stays up.
 
 ### Quality tiers (`stream_tier`)
 
 | Context | max_width | max_fps | Stream |
 |---------|-----------|---------|--------|
-| Fullscreen HD | 1280 | 30 | Main |
-| Fullscreen no HD | 640 | 15 | Sub |
+| Camera fullscreen | 1280 | 30 | Main (second pipeline) |
 | 1×1 HD / Sub | 1280@30 / 640@15 | Main / Sub |
 | Two HD / Sub | 960@20 / 640@15 | Main / Sub |
 | 2×2 HD / Sub | 640@15 | Main / Sub |
@@ -131,7 +132,7 @@ Built in `ViewerApp::desired_streams()` (`app/mod.rs`):
 
 These are the **defaults**. Settings → **Grid decode width** (saved in `ui.toml`) overrides `max_width` per layout.
 
-Fullscreen prefers `direct_url` with protocols cleared (UDP default unless `protocols` is set). Grid uses the NVR/grid URL and configured protocols.
+Fullscreen HD prefers `direct_url` with protocols cleared (UDP default unless `protocols` is set). The grid/substream keeps the NVR/grid URL and configured protocols.
 
 HD is only offered for layouts One / Two / Grid2; denser grids force substream + the pixel budgets above.
 
@@ -155,8 +156,10 @@ Built in `start_pipeline` (`stream.rs`). One pipeline per active camera.
            Settings NVDEC / RUSTCAMS_DECODE=nvdec: nvh264dec / nvcudah264dec
            Settings Auto hardware / RUSTCAMS_DECODE=hw: d3d11h264dec / … (MF / NV / V4L2 fallbacks)
       │
-      ├── NVDEC + CUDA plugins: [cudaconvert → cudascale → caps(RGBA)] → cudadownload
-      ├── HW + D3D11 plugins: d3d11convert → d3d11scale → caps(RGBA) → d3d11download
+      ├── NVDEC + CUDA scale + CUDA–GL: cudaconvert → cudascale → caps(CUDA RGBA) → queue → appsink
+      ├── NVDEC + CUDA scale (needs NVRTC): cudaconvert → cudascale → caps(RGBA) → cudadownload
+      ├── NVDEC + cudadownload: cudadownload (CPU convert/scale after)
+      ├── NVDEC fallback / HW + D3D11 plugins: d3d11convert → d3d11scale → caps(RGBA) → d3d11download
       └── else: direct link from decoder
       ▼
  queue (leaky downstream, max 4 buffers)
@@ -193,7 +196,7 @@ Settings → Display → **Decoder** is saved in `ui.toml` as `decode_backend`. 
 | NVDEC / `nvdec` / `nv` / `nvidia` | Prefer `nvh264dec` / `nvh265dec` (then `nvcudah264dec` / `nvcudah265dec`), else SW |
 | Auto hardware / `hw` / `hardware` / `d3d11` | Prefer `d3d11h264dec` / `d3d11h265dec`, then MF/NV, then V4L2 (`v4l2sl*` / `v4l2h*`), else SW |
 
-When NVDEC is used and `cudadownload` exists, frames go through optional `cudaconvert` / `cudascale` to RGBA in `CUDAMemory`, then download into the leaky queue. When D3D11 decode is used and `d3d11convert` / `d3d11scale` / `d3d11download` exist, the same pattern uses `D3D11Memory`. On link failure (or Linux V4L2 without CUDA download), decoder links straight to the queue (CPU convert/scale).
+When NVDEC is used and `cudaconvert` / `cudascale` exist, frames are converted and scaled on the GPU in `CUDAMemory`. If CUDA–GL interop succeeds, those CUDA RGBA frames go to appsink and the UI copies them into OpenGL textures. That GPU display path is **NVDEC only**. Software and Auto hardware still download / convert on the CPU and upload egui textures. If interop is unavailable, NVDEC falls back to `cudadownload` into the leaky queue. `cudaconvert` / `cudascale` need NVIDIA NVRTC (`nvrtc64_*.dll` on Windows, `libnvrtc.so` on Linux); without it, NVDEC still decodes on the GPU and `cudadownload` copies full frames for CPU convert/scale. Settings → Display shows whether NVRTC / GPU scale / GPU display is active and links to the CUDA Toolkit installer when the library is missing. Restart the app after installing CUDA. If CUDA download is missing, NVDEC tries the D3D11 convert/scale/download path. When D3D11 decode is used and `d3d11convert` / `d3d11scale` / `d3d11download` exist, the same pattern uses `D3D11Memory`. On link failure (or Linux V4L2 without CUDA download), decoder links straight to the queue (CPU convert/scale).
 
 On a **Raspberry Pi 4**, build natively (`scripts/build-on-pi.sh` / `scripts/setup-pi-deps.sh`) and pick **Auto hardware** (or `RUSTCAMS_DECODE=hw`) so the explicit chain can pick VideoCore V4L2 decoders. The UI still needs host Mesa OpenGL/EGL; if the window fails to create, try an X11 session.
 
@@ -220,12 +223,12 @@ On GStreamer’s streaming thread, the appsink `new_sample` callback:
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,  // opaque A=255
+    pub pixels: FramePixels, // CPU RGBA, or a CUDA buffer in NVDEC GPU display
     pub seq: u64,
 }
 ```
 
-There is **no shared GPU texture** between decoder and UI. The UI always uploads CPU RGBA via egui/glow.
+Software and Auto hardware still upload CPU RGBA via egui/glow. NVDEC GPU display copies CUDA frames into OpenGL textures on the UI thread.
 
 ---
 
@@ -248,12 +251,13 @@ Handoff is lock + atomics only: appsink writes the latest frame; UI clones the `
 `update_textures` (`app/mod.rs`):
 
 1. For each **displayed** camera, call `frame_if_newer(id, tex.seq)`.
-2. Prefer `Arc::try_unwrap` so RGBA ownership moves into the `ColorImage` without cloning; otherwise clone pixels.
-3. Transmute RGBA → `Color32` (opaque) → `ColorImage`.
-4. `TextureHandle::set` or `ctx.load_texture`.
-5. Dense grids (3×3 through 6×6, including 6×5) use `TextureOptions::NEAREST`; others use `LINEAR`.
-6. Upload every tile that has a newer frame (uploads are cheap relative to decode).
-7. `paint_cell_contents` / `draw_grid` draw with `painter.image()` and fit mode Contain / Cover / Fill.
+2. NVDEC CUDA frames: copy into a GL texture and paint with a glow callback.
+3. Otherwise prefer `Arc::try_unwrap` so RGBA ownership moves into the `ColorImage` without cloning; otherwise clone pixels.
+4. Transmute RGBA → `Color32` (opaque) → `ColorImage`.
+5. `TextureHandle::set` or `ctx.load_texture`.
+6. Dense grids (3×3 through 6×6, including 6×5) use `TextureOptions::NEAREST`; others use `LINEAR`.
+7. Upload every tile that has a newer frame (uploads are cheap relative to decode).
+8. `paint_cell_contents` / `draw_grid` draw GPU textures or `painter.image()` with fit mode Contain / Cover / Fill.
 
 Repaint cadence: ~16 ms when active, ~250 ms when paused.
 
@@ -353,12 +357,14 @@ ViewerApp (UI thread)
 - Layout buttons
 - Camera fullscreen
 - Fit: contain / cover / fill
+- Decoder, background streams, grid decode width (`ui.toml`)
 
 ### Environment
 
 | Variable | Effect |
 |----------|--------|
 | `RUSTCAMS_DECODE` | `nvdec` / `hw` / `sw` override Settings → Decoder |
+| Settings → Background streams | Keep grid pipelines alive in camera fullscreen (default on; saved in `ui.toml`) |
 | `RUSTCAMS_DEBUG` | Perf overlay on at start; periodic `perf *` logs |
 | `RUST_LOG`, `GST_DEBUG` | Module / GStreamer traces. `GST_DEBUG` can include RTSP userinfo — do not enable on a kiosk. |
 | Bundled GStreamer | Exe-relative tree on Windows packages |
@@ -376,9 +382,9 @@ ViewerApp (UI thread)
 | HTTP video | Not supported |
 | Stale frames | Ring overwritten before UI read — counted in debug / stutter log |
 | Many streams to one NVR/IP | Session limits can fail; keep grids modest or use substreams |
-| Fullscreen vs grid URL | Fullscreen may jump to direct main; exit restores NVR/grid URL |
+| Fullscreen vs grid URL | Fullscreen HD may use direct main; the substream stays on the NVR/grid URL |
 | Dense grids | Forced substream + max_width above; HD disabled |
-| D3D11 solo decode | Stops off-screen pipelines in 1×1 / fullscreen when D3D11 postproc exists |
+| Background streams | Default on: fullscreen keeps the grid decoding so exit is instant. Settings toggle can stop hidden streams instead. The selected camera’s substream stays up either way |
 | Green flash on connect | Keyframe gate + ForceKeyUnit |
 | Clock sync | Always off on appsink (avoids GOP hitch) |
 | HW vs SW stutter | Prefer SW default; use `gap_ms` in `stutter-stats.log` to compare |

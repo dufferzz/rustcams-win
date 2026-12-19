@@ -56,7 +56,7 @@ Crate/binary/dist folder names stay `rustcams` (packaging identity, not branding
 
 ## Streaming / decode (keep docs in sync)
 
-Default decode is **software** (`avdec_*`) via an **explicit** depay/parse chain — not `decodebin`, and not `videorate`. Settings → Decoder can select **NVDEC** or **Auto hardware**; `RUSTCAMS_DECODE=nvdec` / `hw` / `sw` overrides that. Dense-grid tiers are sized for readable OSD (e.g. 5×5 → 352 px).
+Default decode is **software** (`avdec_*`) via an **explicit** depay/parse chain — not `decodebin`, and not `videorate`. Settings → Decoder can select **NVDEC** or **Auto hardware**; `RUSTCAMS_DECODE=nvdec` / `hw` / `sw` overrides that. Settings → Display shows NVRTC / GPU-scale state. NVDEC keeps frames on the GPU through display when CUDA–GL interop works; software and Auto hardware still upload CPU RGBA. Settings → Display → **Background streams** (default on) keeps grid pipelines alive in camera fullscreen. The selected camera’s substream stays up; fullscreen HD is a second pipeline. Dense-grid tiers are sized for readable OSD (e.g. 5×5 → 352 px).
 
 When changing the pipeline, update:
 

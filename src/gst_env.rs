@@ -222,6 +222,14 @@ pub(crate) fn log_decoder_availability() {
     }
     if nv_dec {
         info!("NVIDIA NVDEC decoders present (nvh264dec / nvh265dec)");
+        if cuda_gpu_scale_available() {
+            info!("CUDA convert/scale present — NVDEC will scale on the GPU");
+            if crate::cuda_gl::enabled() {
+                info!("CUDA–GL interop present — NVDEC display stays on the GPU");
+            }
+        } else if cuda_postproc_available() {
+            info!("CUDA download present without cudaconvert/cudascale (NVRTC missing) — NVDEC decode stays on GPU, scale is CPU");
+        }
     }
     if v4l2_dec {
         info!("V4L2 hardware decoders present (Raspberry Pi / Linux stateless or stateful)");
@@ -235,6 +243,136 @@ pub(crate) fn nvdec_available() -> bool {
 
 pub(crate) fn cuda_postproc_available() -> bool {
     gst::ElementFactory::find("cudadownload").is_some()
+}
+
+/// CUDA convert/scale need NVRTC (`nvrtc64_*.dll` / `libnvrtc.so`). Decode and
+/// `cudadownload` still work without it.
+pub(crate) fn cuda_gpu_scale_available() -> bool {
+    gst::ElementFactory::find("cudaconvert").is_some()
+        && gst::ElementFactory::find("cudascale").is_some()
+        && cuda_postproc_available()
+}
+
+/// True when the NVIDIA runtime compiler library is on disk / library path.
+/// GStreamer only registers `cudaconvert` / `cudascale` after it can load this.
+pub(crate) fn nvrtc_library_available() -> bool {
+    nvrtc_search_dirs().iter().any(|dir| dir_has_nvrtc(dir))
+}
+
+pub(crate) fn cuda_toolkit_install_url() -> &'static str {
+    #[cfg(windows)]
+    {
+        "https://developer.nvidia.com/cuda-downloads?target_os=Windows&target_arch=x86_64"
+    }
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    {
+        "https://developer.nvidia.com/cuda-downloads?target_os=Linux&target_arch=aarch64"
+    }
+    #[cfg(all(unix, not(target_arch = "aarch64")))]
+    {
+        "https://developer.nvidia.com/cuda-downloads?target_os=Linux&target_arch=x86_64"
+    }
+}
+
+pub(crate) fn nvrtc_install_hint() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Install CUDA Toolkit (NVRTC), then restart Citadel CCTV. winget: winget install Nvidia.CUDA"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Install CUDA Toolkit on this machine, then restart. Manjaro: sudo pacman -S cuda. Ubuntu: sudo apt install cuda-toolkit. The AppImage uses the host library."
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        "Install the NVIDIA CUDA Toolkit (NVRTC), then restart Citadel CCTV."
+    }
+}
+
+fn nvrtc_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(cuda) = std::env::var_os("CUDA_PATH") {
+            let cuda = PathBuf::from(cuda);
+            dirs.push(cuda.join("bin"));
+            dirs.push(cuda.join("bin").join("x64"));
+        }
+        if let Some(windir) = std::env::var_os("SystemRoot") {
+            dirs.push(PathBuf::from(windir).join("System32"));
+        }
+        dirs.push(PathBuf::from(
+            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
+        ));
+        if let Ok(entries) =
+            std::fs::read_dir(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        {
+            for entry in entries.flatten() {
+                let root = entry.path();
+                dirs.push(root.join("bin"));
+                dirs.push(root.join("bin").join("x64"));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
+            dirs.extend(std::env::split_paths(&ld));
+        }
+        for key in ["CUDA_HOME", "CUDA_PATH"] {
+            if let Some(cuda) = std::env::var_os(key) {
+                let cuda = PathBuf::from(cuda);
+                dirs.push(cuda.join("lib64"));
+                dirs.push(cuda.join("lib"));
+                dirs.push(cuda.join("targets").join("x86_64-linux").join("lib"));
+                dirs.push(cuda.join("targets").join("sbsa-linux").join("lib"));
+            }
+        }
+        dirs.extend([
+            PathBuf::from("/usr/lib"),
+            PathBuf::from("/usr/lib64"),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu"),
+            PathBuf::from("/usr/lib/aarch64-linux-gnu"),
+            PathBuf::from("/usr/local/cuda/lib64"),
+            PathBuf::from("/usr/local/cuda/lib"),
+            PathBuf::from("/opt/cuda/lib64"),
+            PathBuf::from("/opt/cuda/lib"),
+            PathBuf::from("/opt/cuda/targets/x86_64-linux/lib"),
+        ]);
+        if let Ok(entries) = std::fs::read_dir("/usr/local") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("cuda") {
+                    dirs.push(entry.path().join("lib64"));
+                    dirs.push(entry.path().join("targets").join("x86_64-linux").join("lib"));
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn dir_has_nvrtc(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        #[cfg(windows)]
+        {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("nvrtc64_") && lower.ends_with(".dll")
+        }
+        #[cfg(unix)]
+        {
+            name == "libnvrtc.so" || name.starts_with("libnvrtc.so.")
+        }
+    })
 }
 
 pub(crate) fn d3d11_postproc_available() -> bool {

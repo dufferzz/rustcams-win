@@ -3410,19 +3410,22 @@ dependencies = [
 
 [[package]]
 name = "rustcams"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "anyhow",
  "digest_auth",
  "eframe",
  "egui",
  "egui-phosphor",
+ "egui_glow",
  "getrandom 0.2.17",
  "gilrs",
+ "glow",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
  "image",
+ "libloading",
  "md5",
  "parking_lot",
  "percent-encoding",

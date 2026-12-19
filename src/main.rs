@@ -2,6 +2,7 @@
 
 mod anpr;
 mod app;
+mod cuda_gl;
 mod config;
 mod gate;
 mod gst_env;
@@ -24,6 +25,16 @@ use eframe::egui;
 use log_buffer::LogBuffer;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
+
+// Hybrid laptops: keep OpenGL on the NVIDIA GPU so CUDA–GL interop can run.
+#[cfg(windows)]
+#[no_mangle]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(windows)]
+#[no_mangle]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 
 fn log_ansi_enabled() -> bool {
     // Plain text by default on Windows — cmd.exe / redirected consoles often

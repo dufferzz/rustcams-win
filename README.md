@@ -55,7 +55,7 @@ Put `cameras.toml` next to the AppImage, pass the path as the first argument, or
 Publish a GitHub release (tag must already exist):
 
 ```bash
-gh release create v0.3.12 \
+gh release create v0.3.13 \
   dist/Citadel_CCTV-linux-x86_64.AppImage \
   dist/Citadel_CCTV-linux-x86_64.AppImage.sha256
 ```
@@ -179,7 +179,7 @@ licenses\gstreamer\
 
 GStreamer / codecs have LGPL/GPL obligations when redistributing — keep the copied license files with the package.
 
-**Decode (default = software):** rustcams uses an **explicit** pipeline (`rtph264depay` → `h264parse` → decoder), not `decodebin`. By default it selects **libav** (`avdec_h264` / `avdec_h265`), which measured smoother than DXVA on multi-cam grids (lower emit gaps around keyframes). In **Settings → Display → Decoder**, choose **NVDEC** for NVIDIA GPUs (`nvh264dec` / `nvh265dec`; install `gst-plugin-nvcodec` on Arch/Manjaro), or **Auto hardware** for D3D11/MF/NV/V4L2. `RUSTCAMS_DECODE=nvdec` / `hw` / `sw` overrides the saved setting. In **Debug** (Settings → Diagnostics, or `RUSTCAMS_DEBUG=1`), per-stream `dec=` shows the factory in use.
+**Decode (default = software):** rustcams uses an **explicit** pipeline (`rtph264depay` → `h264parse` → decoder), not `decodebin`. By default it selects **libav** (`avdec_h264` / `avdec_h265`), which measured smoother than DXVA on multi-cam grids (lower emit gaps around keyframes). In **Settings → Display → Decoder**, choose **NVDEC** for NVIDIA GPUs (`nvh264dec` / `nvh265dec`; install `gst-plugin-nvcodec` on Arch/Manjaro), or **Auto hardware** for D3D11/MF/NV/V4L2. `RUSTCAMS_DECODE=nvdec` / `hw` / `sw` overrides the saved setting. NVDEC converts and scales on the GPU when CUDA `cudaconvert` / `cudascale` are available (they need NVIDIA NVRTC); otherwise it still decodes on the GPU and downloads frames for CPU scale. In NVDEC mode, CUDA–GL interop also keeps display on the GPU. Software and Auto hardware still upload CPU frames. Settings → Display reports NVRTC / GPU-scale state and links to the CUDA Toolkit installer when it is missing. **Settings → Display → Background streams** (default on) keeps the rest of the grid live in camera fullscreen so exit is instant. In **Debug** (Settings → Diagnostics, or `RUSTCAMS_DEBUG=1`), per-stream `dec=` shows the factory in use.
 
 ## Config
 
@@ -320,16 +320,17 @@ re-sent about every 400 ms so the dome keeps moving. Digest is warmed when
 you **select** a camera. Speeds default to move 30 / zoom 25. Every camera
 is PTZ unless it sets `ptz = false`.
 
-**Fullscreen** switches that camera to its **direct main-stream** URL (same `url`
-rewritten to `…01`) at higher decode width (1280). Pipelines always use
-`appsink sync=false` with a ~450–500 ms RTSP jitterbuffer (no `videorate`);
-grid panes cap size/fps by layout. Exit fullscreen returns to the NVR substream when `[nvr]` is set.
+**Fullscreen** keeps that camera’s grid/substream running and opens a second
+**direct main-stream** pipeline (same `url` rewritten to `…01`) at higher decode
+width (1280). Pipelines always use `appsink sync=false` with a ~450–500 ms RTSP
+jitterbuffer (no `videorate`); grid panes cap size/fps by layout. Exit fullscreen
+drops the HD pipeline and shows the still-live substream.
 
 ## Notes
 
-- Only cameras in the active view are decoded. With **D3D11 plugins present**, 1×1 and camera-fullscreen stop off-screen streams to save CPU/GPU; otherwise fullscreen keeps the rest running so exit is instant.
+- Only cameras in the active view are decoded. **Background streams** (Settings → Display, default on) keeps the grid live during camera fullscreen so exit is instant. The selected camera’s substream stays up either way; HD is an extra fullscreen pipeline. Turn background streams off to stop hidden streams and save CPU/GPU.
 - Prefer substreams (`stream = "sub"`, `/…02`) for grid viewing.
-- Dense grids (3×3+) always use substreams and a moderate decode width (e.g. 5×5 → 352 px, 6×5 → 288 px) so OSD timestamps stay readable; **HD** (main stream) is only available on 1×1 / 2×2 and fullscreen.
+- Dense grids (3×3+) always use substreams and a moderate decode width (e.g. 5×5 → 352 px, 6×5 → 288 px) so OSD timestamps stay readable. Camera fullscreen opens a separate main-stream pipeline for that camera.
 - Default RTSP transport is **UDP** (LAN-friendly) unless you set `protocols` in config. On failure, reconnects alternate to **TCP** when protocols are not pinned. Some Hikvision cams return SETUP **500** with TCP interleaved — pin `protocols = "udp"` in `cameras.toml` if needed.
 - Default video decode is **software** (`avdec_*`). Use `RUSTCAMS_DECODE=hw` for DXVA (Windows) or V4L2 (Raspberry Pi); compare hitch with `stutter-stats.log` (`gap_ms`).
 - Opening many streams to one camera IP can hit its concurrent-session limit; use fewer slots or substreams only.

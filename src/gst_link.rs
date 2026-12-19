@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use crate::gst_env::{cuda_postproc_available, d3d11_postproc_available};
+use crate::gst_env::{cuda_gpu_scale_available, cuda_postproc_available, d3d11_postproc_available};
 
 pub(crate) fn is_audio_caps(caps: &gst::Caps) -> bool {
     caps.structure(0)
@@ -122,6 +122,7 @@ pub(crate) fn link_explicit_video(
     decoder_name_out: &Arc<Mutex<String>>,
     backend: DecodeBackend,
     camera: &str,
+    keep_cuda: bool,
 ) -> Result<()> {
     let Some(queue_sink) = queue.static_pad("sink") else {
         return Err(anyhow!("queue missing sink pad"));
@@ -171,24 +172,18 @@ pub(crate) fn link_explicit_video(
         .ok_or_else(|| anyhow!("depay sink pad"))?;
     src_pad.link(&depay_sink).context("link rtspsrc → depay")?;
 
-    if used_hw && decoder_is_nv(&decoder) && cuda_postproc_available() {
-        match link_cuda_postproc(pipeline, &decoder, &queue_sink, max_width, max_height) {
-            Ok(()) => {
-                debug!(
-                    camera = %camera,
-                    max_width,
-                    max_height,
-                    "linked explicit decode via CUDA convert/scale/download"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    camera = %camera,
-                    error = %format!("{err:#}"),
-                    "CUDA post-process link failed, using CPU after NVDEC"
-                );
-                link_decoder_to_queue(&decoder, &queue_sink)?;
-            }
+    if used_hw && decoder_is_nv(&decoder) {
+        if !link_nvdec_postproc(
+            pipeline,
+            &decoder,
+            &queue_sink,
+            max_width,
+            max_height,
+            camera,
+            keep_cuda,
+        )? {
+            link_decoder_to_queue(&decoder, &queue_sink)?;
+            debug!(camera = %camera, "linked explicit NVDEC decode (CPU path)");
         }
     } else if used_hw && d3d11_postproc_available() {
         match link_d3d11_postproc(pipeline, &decoder, &queue_sink, max_width, max_height) {
@@ -286,6 +281,7 @@ fn make_decoder(backend: DecodeBackend, codec: VideoCodec) -> Result<(gst::Eleme
     let sw_name = sw_decoder_name(codec);
     for name in hw_decoder_names(backend, codec) {
         if let Ok(el) = gst::ElementFactory::make(name).name("dec").build() {
+            configure_hw_decoder(&el);
             return Ok((el, true));
         }
     }
@@ -307,6 +303,110 @@ fn decoder_is_nv(decoder: &gst::Element) -> bool {
             n.starts_with("nv") || n.starts_with("cuda")
         })
         .unwrap_or(false)
+}
+
+fn configure_hw_decoder(decoder: &gst::Element) {
+    if decoder.find_property("qos").is_some() {
+        decoder.set_property("qos", false);
+    }
+    if decoder_is_nv(decoder) && decoder.find_property("num-output-surfaces").is_some() {
+        // 0 = auto. The plugin default of 1 forces an extra copy of every frame.
+        decoder.set_property("num-output-surfaces", 0u32);
+    }
+}
+
+/// NVDEC: CUDA convert/scale when NVRTC is present, else CUDA download, else D3D11.
+/// Returns `Ok(true)` when a GPU path was linked.
+fn link_nvdec_postproc(
+    pipeline: &gst::Pipeline,
+    decoder: &gst::Element,
+    queue_sink: &gst::Pad,
+    max_width: i32,
+    max_height: i32,
+    camera: &str,
+    keep_cuda: bool,
+) -> Result<bool> {
+    if cuda_gpu_scale_available() {
+        match link_cuda_postproc(
+            pipeline,
+            decoder,
+            queue_sink,
+            max_width,
+            max_height,
+            true,
+            keep_cuda,
+        ) {
+            Ok(()) => {
+                debug!(
+                    camera = %camera,
+                    max_width,
+                    max_height,
+                    keep_cuda,
+                    "linked explicit decode via CUDA convert/scale"
+                );
+                return Ok(true);
+            }
+            Err(err) => {
+                warn!(
+                    camera = %camera,
+                    error = %format!("{err:#}"),
+                    "CUDA GPU scale link failed, trying CUDA download"
+                );
+            }
+        }
+    }
+
+    if cuda_postproc_available() {
+        match link_cuda_postproc(
+            pipeline,
+            decoder,
+            queue_sink,
+            max_width,
+            max_height,
+            false,
+            false,
+        ) {
+            Ok(()) => {
+                debug!(
+                    camera = %camera,
+                    max_width,
+                    max_height,
+                    "linked explicit decode via CUDA download"
+                );
+                return Ok(true);
+            }
+            Err(err) => {
+                warn!(
+                    camera = %camera,
+                    error = %format!("{err:#}"),
+                    "CUDA download link failed, trying D3D11 after NVDEC"
+                );
+            }
+        }
+    }
+
+    if d3d11_postproc_available() {
+        match link_d3d11_postproc(pipeline, decoder, queue_sink, max_width, max_height) {
+            Ok(()) => {
+                debug!(
+                    camera = %camera,
+                    max_width,
+                    max_height,
+                    "linked explicit NVDEC decode via D3D11 convert/scale/download"
+                );
+                return Ok(true);
+            }
+            Err(err) => {
+                warn!(
+                    camera = %camera,
+                    error = %format!("{err:#}"),
+                    "D3D11 post-process link failed after NVDEC"
+                );
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn link_decoder_to_queue(decoder: &gst::Element, queue_sink: &gst::Pad) -> Result<()> {
@@ -382,16 +482,10 @@ fn link_cuda_postproc(
     queue_sink: &gst::Pad,
     max_width: i32,
     max_height: i32,
+    gpu_scale: bool,
+    keep_cuda: bool,
 ) -> Result<()> {
-    let download = gst::ElementFactory::make("cudadownload")
-        .name("cudadl")
-        .build()
-        .context("create cudadownload")?;
-
-    let have_gpu_scale = gst::ElementFactory::find("cudaconvert").is_some()
-        && gst::ElementFactory::find("cudascale").is_some();
-
-    if have_gpu_scale {
+    if gpu_scale {
         let convert = gst::ElementFactory::make("cudaconvert")
             .name("cudaconv")
             .build()
@@ -410,9 +504,9 @@ fn link_cuda_postproc(
             .build()
             .context("create CUDA capsfilter")?;
 
-        pipeline.add_many([&convert, &scale, &capsfilter, &download])?;
-        gst::Element::link_many([&convert, &scale, &capsfilter, &download])
-            .context("link cudaconvert → cudadownload")?;
+        pipeline.add_many([&convert, &scale, &capsfilter])?;
+        gst::Element::link_many([&convert, &scale, &capsfilter])
+            .context("link cudaconvert → cudascale")?;
 
         let dec_src = decoder
             .static_pad("src")
@@ -424,6 +518,28 @@ fn link_cuda_postproc(
             .link(&conv_sink)
             .context("link decoder → cudaconvert")?;
 
+        if keep_cuda {
+            let caps_src = capsfilter
+                .static_pad("src")
+                .ok_or_else(|| anyhow!("CUDA caps src pad"))?;
+            caps_src
+                .link(queue_sink)
+                .context("link CUDA caps → queue")?;
+            for el in [&convert, &scale, &capsfilter] {
+                el.sync_state_with_parent()
+                    .context("sync CUDA element state")?;
+            }
+            return Ok(());
+        }
+
+        let download = gst::ElementFactory::make("cudadownload")
+            .name("cudadl")
+            .build()
+            .context("create cudadownload")?;
+        pipeline.add(&download)?;
+        capsfilter
+            .link(&download)
+            .context("link CUDA caps → cudadownload")?;
         let dl_src = download
             .static_pad("src")
             .ok_or_else(|| anyhow!("cudadownload src pad"))?;
@@ -437,6 +553,11 @@ fn link_cuda_postproc(
         }
         return Ok(());
     }
+
+    let download = gst::ElementFactory::make("cudadownload")
+        .name("cudadl")
+        .build()
+        .context("create cudadownload")?;
 
     pipeline.add(&download)?;
     let dec_src = decoder

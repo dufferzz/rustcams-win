@@ -15,7 +15,7 @@ use crate::stats::SystemStats;
 use crate::stream::{StreamDebugRow, StreamManager};
 use crate::views::ViewStore;
 use eframe::egui;
-use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
+use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use gilrs::Gilrs;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -62,8 +62,20 @@ enum SidebarControls {
 }
 
 struct TexCache {
-    handle: TextureHandle,
+    handle: Option<TextureHandle>,
+    gpu: Option<crate::cuda_gl::GpuTexture>,
     seq: u64,
+    size: [usize; 2],
+}
+
+impl TexCache {
+    fn texture_id(&self) -> Option<TextureId> {
+        self.handle.as_ref().map(|h| h.id())
+    }
+
+    fn size_vec2(&self) -> egui::Vec2 {
+        egui::vec2(self.size[0] as f32, self.size[1] as f32)
+    }
 }
 
 struct UiPerf {
@@ -235,6 +247,7 @@ pub struct ViewerApp {
     pause_when_unfocused: bool,
     paused: bool,
     textures: HashMap<String, TexCache>,
+    gl: Option<std::sync::Arc<glow::Context>>,
     stats: SystemStats,
     sidebar_filter: String,
     /// Camera selected for PTZ / Presets (click a grid cell or the library).
@@ -287,6 +300,8 @@ pub struct ViewerApp {
     decode_6x5: i32,
     decode_6x6: i32,
     decode_backend: crate::gst_link::DecodeBackend,
+    /// Keep off-screen grid cameras decoding during camera fullscreen.
+    background_streams: bool,
     /// Second monitor window (same process, shared selection / PTZ).
     aux_open: bool,
     aux_view: usize,
@@ -477,6 +492,7 @@ impl ViewerApp {
             pause_when_unfocused: cfg.viewer.pause_when_unfocused,
             paused: false,
             textures: HashMap::new(),
+            gl: None,
             stats: SystemStats::new(),
             sidebar_filter: String::new(),
             sidebar_ptz_cam: None,
@@ -518,6 +534,7 @@ impl ViewerApp {
             decode_6x5: settings::clamp_decode_width(ui_prefs.decode_6x5),
             decode_6x6: settings::clamp_decode_width(ui_prefs.decode_6x6),
             decode_backend: ui_prefs.decode_backend,
+            background_streams: ui_prefs.background_streams,
             aux_open: false,
             aux_view,
             aux_fullscreen_slot: None,
@@ -799,7 +816,7 @@ impl ViewerApp {
     pub(super) fn apply_resolved_cameras(&mut self, cameras: Vec<CameraConfig>) {
         let keep = self.sidebar_ptz_cam.clone();
         self.streams.stop_all();
-        self.textures.clear();
+        self.clear_textures();
         let mut camera_index = HashMap::new();
         for (i, cam) in cameras.iter().enumerate() {
             camera_index.insert(cam.id.clone(), i);
@@ -1107,18 +1124,39 @@ impl ViewerApp {
         if self.aux_open {
             ids.extend(self.displayed_camera_ids_at(self.aux_view, self.aux_fullscreen_slot));
         }
+        if let Some(id) = self.fullscreen_camera_id(self.views.active, self.fullscreen_slot) {
+            ids.push(fullscreen_stream_id(&id));
+        }
+        if self.aux_open {
+            if let Some(id) = self.fullscreen_camera_id(self.aux_view, self.aux_fullscreen_slot) {
+                ids.push(fullscreen_stream_id(&id));
+            }
+        }
         ids.sort();
         ids.dedup();
         ids
     }
 
+    fn fullscreen_camera_id(
+        &self,
+        view_idx: usize,
+        fullscreen_slot: Option<usize>,
+    ) -> Option<String> {
+        fullscreen_slot.and_then(|slot| {
+            self.views
+                .view(view_idx)
+                .slots
+                .get(slot)
+                .and_then(|s| s.clone())
+        })
+    }
+
     /// Decode width / fps tier for a stream (fullscreen overrides grid tier).
     fn stream_tier_for(&self, layout: Layout, fullscreen: bool) -> (i32, i32, StreamType) {
         if fullscreen {
-            if self.hd {
-                return (self.decode_1_hd, 30, StreamType::Main);
-            }
-            return (self.decode_1, 15, StreamType::Sub);
+            // Camera fullscreen always takes the main/HD stream on a second
+            // pipeline. Grid tiers stay independent of this.
+            return (self.decode_1_hd, 30, StreamType::Main);
         }
         let hd = self.hd && matches!(layout, Layout::One | Layout::Two | Layout::Grid2);
         match layout {
@@ -1163,7 +1201,8 @@ impl ViewerApp {
     ) {
         let view = self.views.view(view_idx);
         let layout = view.layout;
-        let solo = self.streams.d3d11_available()
+        // Off-screen cameras stop only when the user turns background streams off.
+        let solo = !self.background_streams
             && (fullscreen_slot.is_some() || matches!(layout, Layout::One));
         let fullscreen_id =
             fullscreen_slot.and_then(|slot| view.slots.get(slot).and_then(|s| s.clone()));
@@ -1176,28 +1215,39 @@ impl ViewerApp {
             let Some(cam) = self.camera_by_id(&id) else {
                 continue;
             };
-            let fullscreen = fullscreen_id.as_deref() == Some(cam.id.as_str());
-            let (max_width, max_fps, stream) = self.stream_tier_for(layout, fullscreen);
-            let (base_url, protocols) = if fullscreen {
-                if let Some(direct) = cam.direct_url.as_ref() {
-                    (direct.clone(), None)
-                } else {
-                    (cam.url.clone(), cam.protocols.clone())
-                }
-            } else {
-                (cam.url.clone(), cam.protocols.clone())
-            };
+            // Keep the grid/substream pipeline alive. Fullscreen HD is a second
+            // stream so leaving fullscreen does not reconnect the substream.
+            let (max_width, max_fps, stream) = self.stream_tier_for(layout, false);
             Self::merge_stream_request(
                 into,
                 crate::stream::StreamRequest {
                     id: cam.id.clone(),
-                    url: rewrite_stream_digit(&base_url, stream),
-                    protocols,
+                    url: rewrite_stream_digit(&cam.url, stream),
+                    protocols: cam.protocols.clone(),
                     max_width,
                     max_fps,
                     decode: crate::gst_link::DecodeBackend::resolve(self.decode_backend),
                 },
             );
+            if fullscreen_id.as_deref() == Some(cam.id.as_str()) {
+                let (max_width, max_fps, stream) = self.stream_tier_for(layout, true);
+                let (base_url, protocols) = if let Some(direct) = cam.direct_url.as_ref() {
+                    (direct.clone(), None)
+                } else {
+                    (cam.url.clone(), cam.protocols.clone())
+                };
+                Self::merge_stream_request(
+                    into,
+                    crate::stream::StreamRequest {
+                        id: fullscreen_stream_id(&cam.id),
+                        url: rewrite_stream_digit(&base_url, stream),
+                        protocols,
+                        max_width,
+                        max_fps,
+                        decode: crate::gst_link::DecodeBackend::resolve(self.decode_backend),
+                    },
+                );
+            }
         }
     }
 
@@ -1216,7 +1266,7 @@ impl ViewerApp {
                 info!("window inactive — stopping all streams");
                 self.streams.stop_all();
                 self.listen.stop();
-                self.textures.clear();
+                self.clear_textures();
                 self.paused = true;
             }
             return;
@@ -1228,10 +1278,35 @@ impl ViewerApp {
         }
 
         let desired = self.desired_streams();
-        self.streams.sync_active(&desired);
         let keep: Vec<String> = desired.iter().map(|d| d.id.clone()).collect();
-        self.textures.retain(|id, _| keep.contains(id));
+        // Drop GPU textures before pipelines stop so CUDA unregister still has a
+        // live GstCudaContext. Fullscreen exit removes `{camera}#fullscreen`.
+        let drop_ids: Vec<String> = self
+            .textures
+            .keys()
+            .filter(|id| !keep.contains(id))
+            .cloned()
+            .collect();
+        for id in drop_ids {
+            self.drop_texture(&id);
+        }
+        self.streams.sync_active(&desired);
         self.sync_listen_audio();
+    }
+
+    fn clear_textures(&mut self) {
+        let ids: Vec<String> = self.textures.keys().cloned().collect();
+        for id in ids {
+            self.drop_texture(&id);
+        }
+    }
+
+    fn drop_texture(&mut self, id: &str) {
+        if let Some(entry) = self.textures.remove(id) {
+            if let (Some(gl), Some(gpu)) = (self.gl.as_ref(), entry.gpu) {
+                crate::cuda_gl::destroy_texture(gl, gpu);
+            }
+        }
     }
 
     fn update_textures(&mut self, ctx: &egui::Context) {
@@ -1267,42 +1342,139 @@ impl ViewerApp {
             };
             let seq = frame.seq;
             let t0 = Instant::now();
-            let (image, bytes, cloned) = match Arc::try_unwrap(frame) {
-                Ok(owned) => {
-                    let bytes = owned.rgba.len() as u64;
-                    (
-                        color_image_from_rgba(
-                            owned.width as usize,
-                            owned.height as usize,
-                            owned.rgba,
-                        ),
-                        bytes,
+            match &frame.pixels {
+                crate::stream::FramePixels::Cuda { buffer, caps } => {
+                    let Some(gl) = self.gl.clone() else {
+                        continue;
+                    };
+                    let width = frame.width;
+                    let height = frame.height;
+                    let frame_ctx = crate::cuda_gl::buffer_cuda_ctx(buffer).unwrap_or(0);
+                    let recreate = self.textures.get(&id).is_none_or(|entry| {
+                        entry.gpu.as_ref().is_none_or(|gpu| {
+                            gpu.width != width
+                                || gpu.height != height
+                                || gpu.cuda_ctx() != frame_ctx
+                        })
+                    });
+                    if recreate {
+                        self.drop_texture(&id);
+                        match crate::cuda_gl::create_texture(&gl, width, height, dense, buffer) {
+                            Ok(gpu) => {
+                                self.textures.insert(
+                                    id.clone(),
+                                    TexCache {
+                                        handle: None,
+                                        gpu: Some(gpu),
+                                        seq: 0,
+                                        size: [width as usize, height as usize],
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    camera = %id,
+                                    error = %format!("{err:#}"),
+                                    "CUDA–GL texture create failed"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let copy_ok = self
+                        .textures
+                        .get(&id)
+                        .and_then(|entry| entry.gpu.as_ref())
+                        .map(|gpu| crate::cuda_gl::copy_cuda_buffer(gpu, buffer, caps))
+                        .unwrap_or_else(|| Err(anyhow::anyhow!("missing GPU texture")));
+                    if let Err(err) = copy_ok {
+                        warn!(
+                            camera = %id,
+                            error = %format!("{err:#}"),
+                            "CUDA–GL copy failed"
+                        );
+                        continue;
+                    }
+                    if let Some(entry) = self.textures.get_mut(&id) {
+                        entry.seq = seq;
+                    }
+                    self.ui_perf.note_upload(
+                        frame.rgba_bytes(),
+                        t0.elapsed().as_nanos() as u64,
                         false,
-                    )
+                    );
                 }
-                Err(shared) => {
-                    // Race with appsink: clone once rather than skip a present.
-                    let bytes = shared.rgba.len() as u64;
-                    (
-                        color_image_from_rgba(
-                            shared.width as usize,
-                            shared.height as usize,
-                            shared.rgba.clone(),
-                        ),
-                        bytes,
-                        true,
-                    )
+                crate::stream::FramePixels::Rgba(_) => {
+                    let (image, bytes, cloned) = match Arc::try_unwrap(frame) {
+                        Ok(owned) => {
+                            let crate::stream::FramePixels::Rgba(rgba) = owned.pixels else {
+                                continue;
+                            };
+                            let bytes = rgba.len() as u64;
+                            (
+                                color_image_from_rgba(
+                                    owned.width as usize,
+                                    owned.height as usize,
+                                    rgba,
+                                ),
+                                bytes,
+                                false,
+                            )
+                        }
+                        Err(shared) => {
+                            let crate::stream::FramePixels::Rgba(rgba) = &shared.pixels else {
+                                continue;
+                            };
+                            // Race with appsink: clone once rather than skip a present.
+                            let bytes = rgba.len() as u64;
+                            (
+                                color_image_from_rgba(
+                                    shared.width as usize,
+                                    shared.height as usize,
+                                    rgba.clone(),
+                                ),
+                                bytes,
+                                true,
+                            )
+                        }
+                    };
+                    if let Some(entry) = self.textures.get_mut(&id) {
+                        if let Some(handle) = entry.handle.as_mut() {
+                            let size = image.size;
+                            handle.set(image, tex_opts);
+                            entry.seq = seq;
+                            entry.size = size;
+                        } else {
+                            self.drop_texture(&id);
+                            let size = image.size;
+                            let handle = ctx.load_texture(format!("cam-{id}"), image, tex_opts);
+                            self.textures.insert(
+                                id,
+                                TexCache {
+                                    handle: Some(handle),
+                                    gpu: None,
+                                    seq,
+                                    size,
+                                },
+                            );
+                        }
+                    } else {
+                        let size = image.size;
+                        let handle = ctx.load_texture(format!("cam-{id}"), image, tex_opts);
+                        self.textures.insert(
+                            id,
+                            TexCache {
+                                handle: Some(handle),
+                                gpu: None,
+                                seq,
+                                size,
+                            },
+                        );
+                    }
+                    self.ui_perf
+                        .note_upload(bytes, t0.elapsed().as_nanos() as u64, cloned);
                 }
-            };
-            if let Some(entry) = self.textures.get_mut(&id) {
-                entry.handle.set(image, tex_opts);
-                entry.seq = seq;
-            } else {
-                let handle = ctx.load_texture(format!("cam-{id}"), image, tex_opts);
-                self.textures.insert(id, TexCache { handle, seq });
             }
-            self.ui_perf
-                .note_upload(bytes, t0.elapsed().as_nanos() as u64, cloned);
         }
         self.ui_perf
             .note_tex_pass(pass_t0.elapsed().as_nanos() as u64);
@@ -1567,7 +1739,6 @@ impl ViewerApp {
             self.pad_focus_slot = Some(slot);
         }
         self.ptz_rearm_buttons = true;
-        self.hd = true;
         if let Some(cam_id) = self
             .views
             .view(view_idx)
@@ -2003,7 +2174,19 @@ impl eframe::App for ViewerApp {
         self.flush_anpr_persist(true);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.gl.is_none() {
+            if let Some(gl) = frame.gl() {
+                self.gl = Some(std::sync::Arc::clone(gl));
+                // Probe once the GL context exists. Pipelines use the GPU display
+                // path only when the decoder is NVDEC.
+                crate::cuda_gl::probe(gl);
+            }
+        } else if !crate::cuda_gl::probed() {
+            if let Some(gl) = self.gl.as_ref() {
+                crate::cuda_gl::probe(gl);
+            }
+        }
         self.ui_perf.tick_frame();
         self.ensure_maximized_on_launch(ctx);
         self.poll_config_reload();
@@ -2168,6 +2351,10 @@ impl eframe::App for ViewerApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
+}
+
+pub(super) fn fullscreen_stream_id(camera_id: &str) -> String {
+    format!("{camera_id}#fullscreen")
 }
 
 /// Video frames from videoconvert are opaque RGBA (`A=255`), which matches

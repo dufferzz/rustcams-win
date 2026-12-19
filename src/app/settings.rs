@@ -101,6 +101,10 @@ pub struct UiPrefs {
     /// software | nvdec | hardware. `RUSTCAMS_DECODE` overrides when set.
     #[serde(default)]
     pub decode_backend: crate::gst_link::DecodeBackend,
+    /// Keep off-screen grid cameras decoding during camera fullscreen.
+    /// On by default so leaving fullscreen is instant (especially with NVDEC).
+    #[serde(default = "default_true")]
+    pub background_streams: bool,
     /// Play RTSP audio for the selected camera (toolbar speaker). Off by default.
     #[serde(default)]
     pub audio_enabled: bool,
@@ -232,6 +236,7 @@ impl Default for UiPrefs {
             decode_6x5: default_w6x5(),
             decode_6x6: default_w6(),
             decode_backend: crate::gst_link::DecodeBackend::Software,
+            background_streams: true,
             audio_enabled: false,
             stick_deadzone: default_stick_deadzone(),
             shoulder_deadzone: default_shoulder_deadzone(),
@@ -390,6 +395,7 @@ impl ViewerApp {
             decode_6x5: self.decode_6x5,
             decode_6x6: self.decode_6x6,
             decode_backend: self.decode_backend,
+            background_streams: self.background_streams,
             audio_enabled: self.audio_enabled,
             stick_deadzone: clamp_deadzone(self.stick_deadzone),
             shoulder_deadzone: clamp_deadzone(self.shoulder_deadzone),
@@ -1045,6 +1051,85 @@ impl ViewerApp {
                     "NVIDIA NVDEC plugin not found on this machine.".to_string()
                 };
                 ui.label(egui::RichText::new(status).small().weak());
+                if nv_ok {
+                    ui.add_space(6.0);
+                    let gpu_scale = crate::gst_env::cuda_gpu_scale_available();
+                    let nvrtc = crate::gst_env::nvrtc_library_available();
+                    if gpu_scale && crate::cuda_gl::enabled() {
+                        ui.label(
+                            egui::RichText::new(
+                                "NVRTC found — NVDEC converts, scales, and displays on the GPU.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    } else if gpu_scale {
+                        ui.label(
+                            egui::RichText::new(
+                                "NVRTC found — NVDEC converts and scales on the GPU.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    } else if nvrtc {
+                        ui.label(
+                            egui::RichText::new(
+                                "NVRTC library found, but GPU scale is not loaded. Restart Citadel CCTV.",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(255, 190, 70)),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "NVRTC missing — NVDEC still decodes on the GPU; convert and scale currently run on the CPU.",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(255, 190, 70)),
+                        );
+                        ui.hyperlink_to(
+                            "Install CUDA Toolkit (NVRTC)",
+                            crate::gst_env::cuda_toolkit_install_url(),
+                        );
+                        ui.label(
+                            egui::RichText::new(crate::gst_env::nvrtc_install_hint())
+                                .small()
+                                .weak(),
+                        );
+                    }
+                }
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("Background streams");
+                ui.label(
+                    egui::RichText::new(
+                        "Keep the rest of the grid decoding while one camera is fullscreen.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.background_streams,
+                        "Keep background streams running",
+                    )
+                    .on_hover_text(
+                        "On: leaving fullscreen is instant. Off: hidden cameras stop to save CPU/GPU and reconnect when you go back to the grid. The selected camera’s substream stays up either way.",
+                    )
+                    .changed()
+                {
+                    save_ui = true;
+                }
+                ui.label(
+                    egui::RichText::new(if self.background_streams {
+                        "Fullscreen keeps the grid live, including the selected camera’s substream, so exit is immediate."
+                    } else {
+                        "Fullscreen stops hidden cameras. The selected camera’s substream stays up so that camera returns immediately."
+                    })
+                    .small()
+                    .weak(),
+                );
                 ui.add_space(12.0);
                 ui.separator();
                 ui.heading("Grid decode width");

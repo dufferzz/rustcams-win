@@ -1625,18 +1625,45 @@ impl ViewerApp {
         hovered: bool,
         selected: bool,
     ) {
+        self.paint_cell_contents_for_stream(ui, cam, &cam.id, cell, hovered, selected);
+    }
+
+    pub(super) fn paint_cell_contents_for_stream(
+        &self,
+        ui: &mut egui::Ui,
+        cam: &CameraConfig,
+        stream_id: &str,
+        cell: Rect,
+        hovered: bool,
+        selected: bool,
+    ) {
         ui.painter()
             .rect_filled(cell, 0.0, Color32::from_rgb(12, 14, 18));
 
-        let live = self.streams.has_live_frame(&cam.id);
-        let reconnecting = self.streams.is_reconnecting(&cam.id);
-        let err = self.streams.error(&cam.id);
-        let waiting = self.streams.is_running(&cam.id) && !live;
-        let has_tex = self.textures.contains_key(&cam.id);
+        let hd_live = self.streams.has_live_frame(stream_id);
+        let sub_live = self.streams.has_live_frame(&cam.id);
+        let live = hd_live || sub_live;
+        let tex_id = if self.textures.contains_key(stream_id) {
+            stream_id
+        } else {
+            cam.id.as_str()
+        };
+        let reconnecting = !live
+            && (self.streams.is_reconnecting(stream_id) || self.streams.is_reconnecting(&cam.id));
+        let err = if live {
+            None
+        } else {
+            self.streams
+                .error(stream_id)
+                .or_else(|| self.streams.error(&cam.id))
+        };
+        let waiting = !live
+            && (self.streams.is_running(stream_id) || self.streams.is_running(&cam.id));
+        let has_tex = self.textures.contains_key(tex_id);
         let offline = !has_tex || !live || err.is_some() || reconnecting;
 
-        if let Some(tex) = self.textures.get(&cam.id) {
-            let size = tex.handle.size_vec2();
+        if let Some(tex) = self.textures.get(tex_id) {
+            let size = tex.size_vec2();
             let aspect = if size.y > 0.0 {
                 size.x / size.y
             } else {
@@ -1650,12 +1677,19 @@ impl ViewerApp {
                 // Hold last good frame dimmed while reconnecting / waiting for keyframe.
                 Color32::from_rgb(160, 160, 160)
             };
-            painter.image(
-                tex.handle.id(),
-                draw,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                tint,
-            );
+            if let Some(gpu) = tex.gpu.as_ref() {
+                painter.add(egui::PaintCallback {
+                    rect: draw,
+                    callback: crate::cuda_gl::paint_callback(gpu.texture, tint),
+                });
+            } else if let Some(id) = tex.texture_id() {
+                painter.image(
+                    id,
+                    draw,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    tint,
+                );
+            }
         }
 
         let status = if self.paused {
@@ -1728,7 +1762,15 @@ impl ViewerApp {
                         && self.sidebar_ptz_cam.as_deref() == Some(cam.id.as_str());
                     let response =
                         ui.interact(full, Id::new(("fs", view_idx, is_aux)), Sense::click());
-                    self.paint_cell_contents(ui, &cam, full, response.hovered(), selected);
+                    let fs_id = super::fullscreen_stream_id(&cam.id);
+                    self.paint_cell_contents_for_stream(
+                        ui,
+                        &cam,
+                        &fs_id,
+                        full,
+                        response.hovered(),
+                        selected,
+                    );
                     if response.clicked() {
                         self.select_camera(&cam.id);
                     }
