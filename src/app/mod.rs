@@ -1,9 +1,10 @@
 pub(crate) mod icons;
 mod input;
 mod settings;
+pub(crate) mod theme;
 mod ui;
 
-use self::settings::{LibraryGroup, CANVAS_BG, PANEL_BG, STATUS_BG};
+use self::settings::{LibraryGroup, STATUS_BG};
 use crate::config::{
     absolute_path, default_cameras_toml, AppConfig, CameraConfig, ResolvedConfig, StreamType,
 };
@@ -59,6 +60,7 @@ enum SidebarControls {
     #[default]
     Ptz,
     Presets,
+    Patrols,
 }
 
 struct TexCache {
@@ -299,6 +301,8 @@ pub struct ViewerApp {
     decode_5x5: i32,
     decode_6x5: i32,
     decode_6x6: i32,
+    /// Typed decode-width drafts. Live `decode_*` values change only on Apply / Enter.
+    decode_width_drafts: settings::DecodeWidthDrafts,
     decode_backend: crate::gst_link::DecodeBackend,
     /// Keep off-screen grid cameras decoding during camera fullscreen.
     background_streams: bool,
@@ -331,7 +335,6 @@ pub struct ViewerApp {
     /// Shoulder triggers below this pressure are ignored (LT/RT zoom, LB/RB focus).
     shoulder_deadzone: f32,
     camera_list_open: bool,
-    sidebar_open: bool,
     /// Width of the camera library side panel (drag edge to resize).
     sidebar_width: f32,
     /// Height of the PTZ / Presets block under the camera list (drag splitter to resize).
@@ -533,6 +536,19 @@ impl ViewerApp {
             decode_5x5: settings::clamp_decode_width(ui_prefs.decode_5x5),
             decode_6x5: settings::clamp_decode_width(ui_prefs.decode_6x5),
             decode_6x6: settings::clamp_decode_width(ui_prefs.decode_6x6),
+            decode_width_drafts: settings::DecodeWidthDrafts::from_values(
+                settings::clamp_decode_width(ui_prefs.decode_1),
+                settings::clamp_decode_width(ui_prefs.decode_1_hd),
+                settings::clamp_decode_width(ui_prefs.decode_2),
+                settings::clamp_decode_width(ui_prefs.decode_2_hd),
+                settings::clamp_decode_width(ui_prefs.decode_2x2),
+                settings::clamp_decode_width(ui_prefs.decode_2x2_hd),
+                settings::clamp_decode_width(ui_prefs.decode_3x3),
+                settings::clamp_decode_width(ui_prefs.decode_4x4),
+                settings::clamp_decode_width(ui_prefs.decode_5x5),
+                settings::clamp_decode_width(ui_prefs.decode_6x5),
+                settings::clamp_decode_width(ui_prefs.decode_6x6),
+            ),
             decode_backend: ui_prefs.decode_backend,
             background_streams: ui_prefs.background_streams,
             aux_open: false,
@@ -554,7 +570,6 @@ impl ViewerApp {
             stick_deadzone: settings::clamp_deadzone(ui_prefs.stick_deadzone),
             shoulder_deadzone: settings::clamp_deadzone(ui_prefs.shoulder_deadzone),
             camera_list_open: ui_prefs.camera_list_open,
-            sidebar_open: ui_prefs.sidebar_open,
             sidebar_width: settings::clamp_sidebar_width(ui_prefs.sidebar_width),
             sidebar_controls_height: settings::clamp_sidebar_controls_height(
                 ui_prefs.sidebar_controls_height,
@@ -941,6 +956,7 @@ impl ViewerApp {
     }
 
     /// Sort one library group's cameras A–Z by display name.
+    #[allow(dead_code)] // Group heading actions are hidden from the sidebar.
     pub(super) fn sort_library_group(&mut self, group_idx: usize) {
         if group_idx >= self.library_groups.len() {
             return;
@@ -950,6 +966,7 @@ impl ViewerApp {
         self.save_ui_prefs();
     }
 
+    #[allow(dead_code)] // Group creation is hidden from the sidebar.
     pub(super) fn add_library_group(&mut self) {
         self.ensure_library_groups(false);
         let n = self.library_groups.len() + 1;
@@ -964,6 +981,7 @@ impl ViewerApp {
         self.save_ui_prefs();
     }
 
+    #[allow(dead_code)] // Group heading actions are hidden from the sidebar.
     pub(super) fn delete_library_group(&mut self, group_idx: usize) {
         if self.library_groups.len() <= 1 || group_idx >= self.library_groups.len() {
             return;
@@ -980,6 +998,7 @@ impl ViewerApp {
         self.save_ui_prefs();
     }
 
+    #[allow(dead_code)] // Group heading actions are hidden from the sidebar.
     pub(super) fn finish_library_rename(&mut self) {
         let Some(idx) = self.library_renaming.take() else {
             return;
@@ -1600,7 +1619,8 @@ impl ViewerApp {
         self.sidebar_ptz_cam = Some(cam_id.to_string());
         if let Some(target) = target {
             self.ptz.prewarm(target.clone());
-            self.ptz.fetch_presets(target);
+            self.ptz.fetch_presets(target.clone());
+            self.ptz.fetch_patrols(target);
         }
         self.sync_listen_audio();
     }
@@ -1674,6 +1694,7 @@ impl ViewerApp {
     }
 
     /// Fill `view_idx` with every camera in a library group (auto-picks a layout that fits).
+    #[allow(dead_code)] // Group heading actions are hidden from the sidebar.
     fn play_library_group(&mut self, group_idx: usize, view_idx: usize, is_aux: bool) {
         let ids: Vec<String> = match self.library_groups.get(group_idx) {
             Some(g) => g
@@ -2230,10 +2251,9 @@ impl eframe::App for ViewerApp {
 
         if !self.window_fullscreen {
             egui::TopBottomPanel::top("toolbar")
+                .show_separator_line(false)
                 .frame(
-                    egui::Frame::NONE
-                        .fill(PANEL_BG)
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                    theme::panel_frame(),
                 )
                 .show(ctx, |ui| {
                     self.toolbar(ui, self.views.active, false);
@@ -2241,46 +2261,22 @@ impl eframe::App for ViewerApp {
 
             if self.debug_overlay {
                 egui::TopBottomPanel::bottom("statusbar")
-                    .exact_height(26.0)
+                    .exact_height(28.0)
                     .frame(
                         egui::Frame::NONE
                             .fill(STATUS_BG)
-                            .inner_margin(egui::Margin::symmetric(10, 4)),
+                            .inner_margin(egui::Margin::symmetric(12, 6)),
                     )
                     .show(ctx, |ui| {
                         self.status_bar(ui);
                     });
             }
 
-            if self.sidebar_open {
-                self.show_resizable_camera_sidebar(ctx, self.views.active, false, "cameras_side");
-            } else {
-                egui::SidePanel::left("cameras_collapsed")
-                    .exact_width(28.0)
-                    .resizable(false)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(PANEL_BG)
-                            .inner_margin(egui::Margin::symmetric(4, 6)),
-                    )
-                    .show(ctx, |ui| {
-                        if ui
-                            .small_button(icons::CARET_RIGHT)
-                            .on_hover_text("Show sidebar")
-                            .clicked()
-                        {
-                            self.sidebar_open = true;
-                            self.save_ui_prefs();
-                        }
-                    });
-            }
+            self.show_resizable_camera_sidebar(ctx, self.views.active, false, "cameras_side");
         } else if Self::update_fs_toolbar_reveal(&mut self.fs_toolbar_reveal, ctx) {
             egui::TopBottomPanel::top("toolbar_fs")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(PANEL_BG)
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
-                )
+                .show_separator_line(false)
+                .frame(theme::panel_frame())
                 .show(ctx, |ui| {
                     self.toolbar(ui, self.views.active, false);
                 });
@@ -2291,11 +2287,7 @@ impl eframe::App for ViewerApp {
         }
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(CANVAS_BG)
-                    .inner_margin(egui::Margin::ZERO),
-            )
+            .frame(theme::canvas_frame())
             .show(ctx, |ui| {
                 let full = ui.max_rect();
 

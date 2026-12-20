@@ -130,7 +130,7 @@ Built in `ViewerApp::desired_streams()` (`app/mod.rs`):
 | 6×5 | 288 @ 15 | **Sub only** |
 | 6×6 | 288 @ 15 | **Sub only** |
 
-These are the **defaults**. Settings → **Grid decode width** (saved in `ui.toml`) overrides `max_width` per layout.
+These are the **defaults**. Settings → **Grid decode width** (saved in `ui.toml`) overrides `max_width` per layout. Type a value, then press Enter or **Apply decode widths**.
 
 Fullscreen HD prefers `direct_url` with protocols cleared (UDP default unless `protocols` is set). The grid/substream keeps the NVR/grid URL and configured protocols.
 

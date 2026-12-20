@@ -3,7 +3,8 @@ use super::{DragPayload, SidebarControls, UpdateBanner, ViewerApp};
 use crate::config::CameraConfig;
 use crate::layout::{FitMode, Layout};
 use crate::ptz::{
-    ParkAction, ParkActionStatus, PresetListStatus, PtzVector, PTZ_MOVE_SPEED, PTZ_ZOOM_SPEED,
+    call_patrol_number, ParkAction, ParkActionStatus, PatrolListStatus, PresetListStatus, PtzVector,
+    PTZ_MOVE_SPEED, PTZ_ZOOM_SPEED,
 };
 use crate::stream::log_stream_debug_rows;
 use crate::views::View;
@@ -12,20 +13,44 @@ use egui::{Color32, Id, Rect, Sense, Vec2};
 use std::time::Instant;
 use tracing::info;
 
-use super::settings::{clamp_sidebar_controls_height, clamp_sidebar_width, CANVAS_BG, PANEL_BG};
+use super::settings::{clamp_sidebar_controls_height, clamp_sidebar_width, PANEL_BG};
+use super::theme;
 
 impl ViewerApp {
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui, view_idx: usize, is_aux: bool) {
+        let accent = self.accent;
+        ui.spacing_mut().item_spacing.y = 0.0;
         ui.horizontal(|ui| {
-            ui.heading(crate::config::app_screen_title(
-                &self.app_name,
-                if is_aux {
-                    Some(2)
-                } else {
-                    self.aux_open.then_some(1)
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let brand = if is_aux {
+                format!("{}  ·  2", self.app_name)
+            } else if self.aux_open {
+                format!("{}  ·  1", self.app_name)
+            } else {
+                self.app_name.clone()
+            };
+            let scale = self.ui_scale;
+            let row_h = (30.0 * scale).max(26.0);
+            let brand_font =
+                egui::FontId::new(18.0 * scale, egui::FontFamily::Name("semibold".into()));
+            let brand_w = ui
+                .painter()
+                .layout_no_wrap(brand.clone(), brand_font.clone(), theme::TEXT)
+                .size()
+                .x;
+            ui.allocate_ui_with_layout(
+                Vec2::new(brand_w, row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(row_h);
+                    ui.label(
+                        egui::RichText::new(brand)
+                            .font(brand_font)
+                            .color(theme::TEXT),
+                    );
                 },
-            ));
-            ui.separator();
+            );
+            ui.add_space(6.0);
 
             let view_names: Vec<String> = self.views.views.iter().map(|v| v.name.clone()).collect();
             let mut active = view_idx;
@@ -36,6 +61,7 @@ impl ViewerApp {
                         .cloned()
                         .unwrap_or_else(|| "View".into()),
                 )
+                .width(128.0)
                 .show_ui(ui, |ui| {
                     for (i, name) in view_names.iter().enumerate() {
                         if ui.selectable_label(i == active, name).clicked() {
@@ -55,8 +81,7 @@ impl ViewerApp {
                 self.save_ui_prefs();
             }
 
-            if ui
-                .small_button(icons::PLUS)
+            if theme::icon_button(ui, icons::PLUS, false, accent)
                 .on_hover_text("New view")
                 .clicked()
             {
@@ -76,8 +101,7 @@ impl ViewerApp {
             }
 
             if !is_aux {
-                if ui
-                    .small_button(icons::PENCIL_SIMPLE)
+                if theme::icon_button(ui, icons::PENCIL_SIMPLE, false, accent)
                     .on_hover_text("Rename view")
                     .clicked()
                 {
@@ -88,7 +112,10 @@ impl ViewerApp {
 
             let can_delete = self.views.views.len() > 1;
             if ui
-                .add_enabled(can_delete, egui::Button::new(icons::TRASH).small())
+                .add_enabled_ui(can_delete, |ui| {
+                    theme::icon_button(ui, icons::TRASH, false, accent)
+                })
+                .inner
                 .on_hover_text("Delete view")
                 .clicked()
             {
@@ -106,13 +133,11 @@ impl ViewerApp {
 
             {
                 let dirty = self.views.is_dirty();
-                let icon = if dirty {
-                    egui::RichText::new(icons::FLOPPY_DISK).color(self.accent)
-                } else {
-                    egui::RichText::new(icons::FLOPPY_DISK).color(Color32::from_rgb(110, 115, 125))
-                };
                 if ui
-                    .add_enabled(dirty, egui::Button::new(icon).small())
+                    .add_enabled_ui(dirty, |ui| {
+                        theme::icon_button(ui, icons::FLOPPY_DISK, dirty, accent)
+                    })
+                    .inner
                     .on_hover_text(if dirty {
                         "Save views (unsaved changes)"
                     } else {
@@ -124,7 +149,7 @@ impl ViewerApp {
                 }
             }
 
-            ui.separator();
+            ui.add_space(8.0);
 
             let current_layout = self.views.view(view_idx).layout;
             let no_cam_fs = if is_aux {
@@ -132,9 +157,15 @@ impl ViewerApp {
             } else {
                 self.fullscreen_slot.is_none()
             };
-            for layout in Layout::all() {
-                if ui
-                    .selectable_label(current_layout == *layout && no_cam_fs, layout.label())
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for layout in Layout::all() {
+                    if theme::chip(
+                        ui,
+                        current_layout == *layout && no_cam_fs,
+                        layout.label(),
+                        accent,
+                    )
                     .on_hover_text(match layout {
                         Layout::One => "Single camera",
                         Layout::Two => "Two cameras stacked (vertical split)",
@@ -146,12 +177,13 @@ impl ViewerApp {
                         Layout::Grid6 => "6×6 grid",
                     })
                     .clicked()
-                {
-                    self.set_layout_at(view_idx, *layout);
+                    {
+                        self.set_layout_at(view_idx, *layout);
+                    }
                 }
-            }
+            });
 
-            ui.separator();
+            ui.add_space(6.0);
             let audio_label = if self.audio_enabled {
                 icons::SPEAKER_HIGH
             } else {
@@ -164,8 +196,7 @@ impl ViewerApp {
             } else {
                 "Audio on — select a camera to listen".to_string()
             };
-            if ui
-                .selectable_label(self.audio_enabled, audio_label)
+            if theme::icon_button(ui, audio_label, self.audio_enabled, accent)
                 .on_hover_text(audio_tip)
                 .clicked()
             {
@@ -175,7 +206,6 @@ impl ViewerApp {
                 info!(audio = self.audio_enabled, "camera audio toggled");
             }
 
-            ui.separator();
             if self.gate_draft.is_configured() {
                 let gate_busy = self.gate_busy();
                 let gate_tip = if let Some(msg) = self.gate_status_text() {
@@ -183,25 +213,22 @@ impl ViewerApp {
                 } else {
                     "Open gates (confirms first). DualShock Share, then Enter or ✕.".to_string()
                 };
-                if ui
-                    .add_enabled(
-                        !gate_busy && !self.pending_gate_confirm,
-                        egui::Button::new(if gate_busy {
-                            "Opening…".to_string()
-                        } else {
-                            icons::labeled(icons::DOOR_OPEN, "Open Gate")
-                        }),
-                    )
+                let gate_enabled = !gate_busy && !self.pending_gate_confirm;
+                let gate_label = if gate_busy {
+                    "Opening…".to_string()
+                } else {
+                    icons::labeled(icons::DOOR_OPEN, "Open Gate")
+                };
+                if theme::text_button(ui, &gate_label, gate_enabled)
                     .on_hover_text(gate_tip)
                     .clicked()
+                    && gate_enabled
                 {
                     self.prompt_open_gates();
                 }
-                ui.separator();
             }
             if !is_aux {
-                if ui
-                    .selectable_label(self.window_fullscreen, icons::CORNERS_OUT)
+                if theme::icon_button(ui, icons::CORNERS_OUT, self.window_fullscreen, accent)
                     .on_hover_text(
                         "OS / monitor fullscreen (Esc / right-click grid / Triangle to toggle)",
                     )
@@ -210,8 +237,7 @@ impl ViewerApp {
                     let on = !self.window_fullscreen;
                     self.set_window_fullscreen(ui.ctx(), on);
                 }
-                if ui
-                    .selectable_label(self.aux_open, icons::MONITOR)
+                if theme::icon_button(ui, icons::MONITOR, self.aux_open, accent)
                     .on_hover_text(
                         "Open a second window for another monitor (shared PTZ selection)",
                     )
@@ -223,16 +249,14 @@ impl ViewerApp {
                     }
                 }
             } else {
-                if ui
-                    .selectable_label(self.aux_window_fullscreen, icons::CORNERS_OUT)
+                if theme::icon_button(ui, icons::CORNERS_OUT, self.aux_window_fullscreen, accent)
                     .on_hover_text("OS / monitor fullscreen for this window (Esc to toggle)")
                     .clicked()
                 {
                     let on = !self.aux_window_fullscreen;
                     self.aux_window_fullscreen = on;
                 }
-                if ui
-                    .button(icons::X)
+                if theme::icon_button(ui, icons::X, false, accent)
                     .on_hover_text("Close second window")
                     .clicked()
                 {
@@ -246,9 +270,7 @@ impl ViewerApp {
                 self.fullscreen_slot
             };
             if fs_slot.is_some() {
-                ui.separator();
-                if ui
-                    .button(icons::ARROW_U_UP_LEFT)
+                if theme::icon_button(ui, icons::ARROW_U_UP_LEFT, false, accent)
                     .on_hover_text("Exit camera fullscreen")
                     .clicked()
                 {
@@ -280,12 +302,14 @@ impl ViewerApp {
 
             if !is_aux {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(icons::GEAR)
+                    if theme::icon_button(ui, icons::GEAR, self.show_settings, accent)
                         .on_hover_text("Settings — NVR, gates, decode width, log file, accent")
                         .clicked()
                     {
                         self.show_settings = !self.show_settings;
+                        if self.show_settings {
+                            self.sync_decode_width_drafts();
+                        }
                     }
                     if self.paused {
                         ui.colored_label(
@@ -296,6 +320,7 @@ impl ViewerApp {
                 });
             }
         });
+        theme::paint_bottom_hairline(ui);
 
         if self.show_rename {
             egui::Window::new("Rename view")
@@ -336,25 +361,14 @@ impl ViewerApp {
         let panel = egui::SidePanel::left(id)
             .exact_width(width)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(PANEL_BG)
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
             )
             .show(ctx, |ui| {
                 ui.set_max_width(ui.max_rect().width());
-                if !is_aux {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .small_button(icons::CARET_LEFT)
-                            .on_hover_text("Collapse sidebar")
-                            .clicked()
-                        {
-                            self.sidebar_open = false;
-                            self.save_ui_prefs();
-                        }
-                    });
-                }
                 self.camera_sidebar(ui, view_idx, is_aux);
             });
 
@@ -398,39 +412,11 @@ impl ViewerApp {
     }
 
     pub(super) fn camera_sidebar(&mut self, ui: &mut egui::Ui, view_idx: usize, is_aux: bool) {
-        let mut save_groups = false;
         let mut lib_drop: Option<(String, usize, usize)> = None;
-        let mut add_group = false;
-        let mut delete_group: Option<usize> = None;
-        let mut start_rename: Option<usize> = None;
-        let mut finish_rename = false;
-        let mut cancel_rename = false;
         let mut select_cam: Option<String> = None;
         let mut assign_cam: Option<String> = None;
-        let mut play_group: Option<usize> = None;
-        let mut sort_group: Option<usize> = None;
 
         ui.set_max_width(ui.max_rect().width());
-        ui.horizontal(|ui| {
-            // Horizontal layouts report infinite available_width — size from max_rect.
-            let btn_reserve = 64.0;
-            let edit_w =
-                (ui.max_rect().width() - btn_reserve - ui.spacing().item_spacing.x).max(40.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.sidebar_filter)
-                    .hint_text("Filter…")
-                    .desired_width(edit_w),
-            );
-            if ui
-                .small_button(icons::labeled(icons::PLUS, "Group"))
-                .on_hover_text("Create a camera group")
-                .clicked()
-            {
-                add_group = true;
-            }
-        });
-        ui.add_space(4.0);
-
         let filter = self.sidebar_filter.to_ascii_lowercase();
         let active_ids = self.view_camera_ids_at(view_idx);
         let selected_ptz = self.sidebar_ptz_cam.clone();
@@ -449,145 +435,26 @@ impl ViewerApp {
             .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let group_count = self.library_groups.len();
-                let multi = group_count > 1;
                 for gi in 0..group_count {
-                    let group_name = self.library_groups[gi].name.clone();
-                    let mut group_open = self.library_groups[gi].open;
                     let cam_ids = self.library_groups[gi].cameras.clone();
-
-                    if self.library_renaming == Some(gi) {
-                        ui.horizontal(|ui| {
-                            let edit_w = (ui.max_rect().width() - 52.0).max(40.0);
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut self.library_rename_buf)
-                                    .desired_width(edit_w)
-                                    .hint_text("Group name"),
-                            );
-                            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                finish_rename = true;
-                            }
-                            if ui.small_button("OK").clicked() {
-                                finish_rename = true;
-                            }
-                            if ui.small_button("✕").clicked() {
-                                cancel_rename = true;
-                            }
-                        });
-                    }
-
-                    let mut body = |ui: &mut egui::Ui| {
-                        self.library_group_body(
-                            ui,
-                            is_aux,
-                            gi,
-                            &cam_ids,
-                            &filter,
-                            &active_ids,
-                            selected_ptz.as_deref(),
-                            dragging_library,
-                            &mut lib_drop,
-                            &mut select_cam,
-                            &mut assign_cam,
-                        );
-                    };
-
-                    // Always show a header so groups can be double-clicked to play.
-                    // Let egui own open/close via click; we only seed default_open from prefs
-                    // and write back when the header toggles (not on double-click play).
-                    let header =
-                        egui::CollapsingHeader::new(format!("{}  ({})", group_name, cam_ids.len()))
-                            .id_salt(("lib_group", is_aux, gi))
-                            .default_open(group_open)
-                            .show(ui, |ui| body(ui));
-
-                    if header.header_response.double_clicked() {
-                        play_group = Some(gi);
-                        // Double-click also toggles egui's open state — put it back.
-                        let id = ui.make_persistent_id(("lib_group", is_aux, gi));
-                        if let Some(mut state) =
-                            egui::collapsing_header::CollapsingState::load(ui.ctx(), id)
-                        {
-                            if state.is_open() != group_open {
-                                state.toggle(ui);
-                                state.store(ui.ctx());
-                            }
-                        }
-                    } else if header.header_response.clicked() {
-                        group_open = !group_open;
-                        if let Some(g) = self.library_groups.get_mut(gi) {
-                            g.open = group_open;
-                            save_groups = true;
-                        }
-                    }
-                    header.header_response.context_menu(|ui| {
-                        if ui.button("Play group").clicked() {
-                            play_group = Some(gi);
-                            ui.close_menu();
-                        }
-                        if ui.button("Sort A–Z").clicked() {
-                            sort_group = Some(gi);
-                            ui.close_menu();
-                        }
-                        if ui.button("Rename").clicked() {
-                            start_rename = Some(gi);
-                            ui.close_menu();
-                        }
-                        if multi && ui.button("Delete group").clicked() {
-                            delete_group = Some(gi);
-                            ui.close_menu();
-                        }
-                    });
-                    header.header_response.clone().on_hover_text(
-                        "Click to expand/collapse · double-click to play on the grid",
+                    self.library_group_body(
+                        ui,
+                        is_aux,
+                        gi,
+                        &cam_ids,
+                        &filter,
+                        &active_ids,
+                        selected_ptz.as_deref(),
+                        dragging_library,
+                        &mut lib_drop,
+                        &mut select_cam,
+                        &mut assign_cam,
                     );
-
-                    let href = &header.header_response;
-                    let hovering = href.dnd_hover_payload::<DragPayload>().is_some()
-                        || (href.contains_pointer()
-                            && matches!(&self.cross_drag, Some(DragPayload::FromLibrary(_))));
-                    if hovering {
-                        ui.painter().rect_stroke(
-                            href.rect,
-                            2.0,
-                            egui::Stroke::new(1.5_f32, self.accent),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    if let Some(payload) = href.dnd_release_payload::<DragPayload>() {
-                        if let DragPayload::FromLibrary(id) = (*payload).clone() {
-                            lib_drop = Some((id, gi, cam_ids.len()));
-                            self.cross_drag = None;
-                        }
-                    } else if href.contains_pointer() && ui.input(|i| i.pointer.primary_released())
-                    {
-                        if let Some(DragPayload::FromLibrary(id)) = self.cross_drag.take() {
-                            lib_drop = Some((id, gi, cam_ids.len()));
-                        }
-                    }
                 }
             });
 
-        if add_group {
-            self.add_library_group();
-        }
-        if let Some(gi) = start_rename {
-            self.library_renaming = Some(gi);
-            self.library_rename_buf = self
-                .library_groups
-                .get(gi)
-                .map(|g| g.name.clone())
-                .unwrap_or_default();
-        }
-        if finish_rename {
-            self.finish_library_rename();
-        }
-        if cancel_rename {
-            self.library_renaming = None;
-        }
-        if let Some(gi) = delete_group {
-            self.delete_library_group(gi);
-        }
         if let Some((id, g, i)) = lib_drop {
             self.library_move_camera(&id, g, i);
         }
@@ -596,15 +463,6 @@ impl ViewerApp {
         }
         if let Some(id) = assign_cam {
             self.assign_camera_to_selected_slot(&id, view_idx, is_aux);
-        }
-        if let Some(gi) = play_group {
-            self.play_library_group(gi, view_idx, is_aux);
-        }
-        if let Some(gi) = sort_group {
-            self.sort_library_group(gi);
-        }
-        if save_groups {
-            self.save_ui_prefs();
         }
 
         // Drag splitter between camera list and PTZ / Presets.
@@ -665,6 +523,7 @@ impl ViewerApp {
         select_cam: &mut Option<String>,
         assign_cam: &mut Option<String>,
     ) {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut visible: Vec<(usize, String, String, bool, bool)> = Vec::new();
         for (ci, id) in cam_ids.iter().enumerate() {
             let Some(cam) = self.camera_by_id(id) else {
@@ -728,24 +587,65 @@ impl ViewerApp {
             let is_ptz_sel = selected_ptz == Some(id.as_str());
             let accent = self.accent;
             let response = ui.dnd_drag_source(item_id, payload.clone(), |ui| {
-                let mark = if on_view { icons::PLAY } else { icons::SQUARE };
-                let label = if has_ptz {
-                    format!("{mark}  {name}  {}", icons::CROSSHAIR)
+                let width = ui.available_width();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
+                let hovered = resp.hovered();
+                if is_ptz_sel {
+                    ui.painter().rect_filled(
+                        rect,
+                        8.0,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+                    );
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+                        2.0,
+                        selection_border(has_ptz),
+                    );
+                } else if hovered {
+                    ui.painter().rect_filled(rect, 8.0, theme::ROW_HOVER);
+                }
+                let dot = if on_view {
+                    accent
                 } else {
-                    format!("{mark}  {name}")
+                    Color32::from_rgb(72, 78, 88)
                 };
+                ui.painter()
+                    .circle_filled(egui::pos2(rect.min.x + 12.0, rect.center().y), 3.4, dot);
                 let color = if is_ptz_sel {
                     selection_border(has_ptz)
                 } else if on_view {
-                    super::settings::mix_rgb(accent, Color32::from_rgb(200, 210, 220), 0.35)
+                    super::settings::mix_rgb(accent, Color32::from_rgb(220, 226, 234), 0.45)
                 } else {
-                    Color32::from_rgb(210, 210, 210)
+                    theme::TEXT
                 };
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).color(color))
-                        .truncate()
-                        .sense(Sense::click_and_drag()),
-                )
+                let text_right = if has_ptz {
+                    rect.max.x - 22.0
+                } else {
+                    rect.max.x - 8.0
+                };
+                ui.painter()
+                    .with_clip_rect(Rect::from_min_max(
+                        egui::pos2(rect.min.x + 22.0, rect.min.y),
+                        egui::pos2(text_right, rect.max.y),
+                    ))
+                    .text(
+                        egui::pos2(rect.min.x + 22.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &name,
+                        self.scaled_font(13.0),
+                        color,
+                    );
+                if has_ptz {
+                    ui.painter().text(
+                        egui::pos2(rect.max.x - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        icons::CROSSHAIR,
+                        self.scaled_font(12.0),
+                        theme::MUTED,
+                    );
+                }
+                resp
             });
 
             let row = &response.response;
@@ -794,7 +694,6 @@ impl ViewerApp {
             } else if clicked {
                 *select_cam = Some(id);
             }
-            ui.add_space(2.0);
         }
 
         if dragging_library && !cam_ids.is_empty() && filter.is_empty() {
@@ -826,20 +725,61 @@ impl ViewerApp {
     fn sidebar_ptz_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .selectable_label(self.sidebar_controls == SidebarControls::Ptz, "PTZ")
-                .clicked()
+            if theme::chip(
+                ui,
+                self.sidebar_controls == SidebarControls::Ptz,
+                "PTZ",
+                self.accent,
+            )
+            .clicked()
             {
                 self.sidebar_controls = SidebarControls::Ptz;
             }
-            if ui
-                .selectable_label(self.sidebar_controls == SidebarControls::Presets, "Presets")
-                .clicked()
+            if theme::chip(
+                ui,
+                self.sidebar_controls == SidebarControls::Presets,
+                "Presets",
+                self.accent,
+            )
+            .clicked()
             {
                 self.sidebar_controls = SidebarControls::Presets;
                 if let Some(target) = self.active_ptz_target() {
                     self.ptz.fetch_presets(target);
                 }
+            }
+            if let Some(target) = self.active_ptz_target() {
+                if matches!(self.ptz.preset_status(&target), PresetListStatus::Idle) {
+                    self.ptz.fetch_presets(target.clone());
+                }
+                if matches!(self.ptz.patrol_status(&target), PatrolListStatus::Idle) {
+                    self.ptz.fetch_patrols(target.clone());
+                }
+                match patrol_choices(
+                    &self.ptz.preset_status(&target),
+                    &self.ptz.patrol_status(&target),
+                ) {
+                    None => ui.ctx().request_repaint(),
+                    Some(list) if !list.is_empty() => {
+                        if theme::chip(
+                            ui,
+                            self.sidebar_controls == SidebarControls::Patrols,
+                            "Patrols",
+                            self.accent,
+                        )
+                        .clicked()
+                        {
+                            self.sidebar_controls = SidebarControls::Patrols;
+                        }
+                    }
+                    Some(_) => {
+                        if self.sidebar_controls == SidebarControls::Patrols {
+                            self.sidebar_controls = SidebarControls::Ptz;
+                        }
+                    }
+                }
+            } else if self.sidebar_controls == SidebarControls::Patrols {
+                self.sidebar_controls = SidebarControls::Ptz;
             }
         });
 
@@ -893,6 +833,7 @@ impl ViewerApp {
         match self.sidebar_controls {
             SidebarControls::Ptz => self.sidebar_ptz_pad(ui),
             SidebarControls::Presets => self.sidebar_presets_list(ui),
+            SidebarControls::Patrols => self.sidebar_patrols_list(ui),
         }
     }
 
@@ -1177,8 +1118,12 @@ impl ViewerApp {
                     );
                 }
                 PresetListStatus::Ready(list) => {
+                    let n = list
+                        .iter()
+                        .filter(|p| call_patrol_number(&p.name).is_none())
+                        .count();
                     ui.label(
-                        egui::RichText::new(format!("{} presets", list.len()))
+                        egui::RichText::new(format!("{n} presets"))
                             .small()
                             .color(Color32::from_rgb(140, 160, 140)),
                     );
@@ -1204,21 +1149,101 @@ impl ViewerApp {
             .id_salt("ptz_presets")
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for preset in &presets {
-                    let label = format!("{:>3}  {}", preset.id, preset.name);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(label).color(Color32::from_rgb(220, 220, 220)),
-                            )
-                            .frame(false)
-                            .min_size(Vec2::new(ui.available_width(), 0.0)),
-                        )
-                        .clicked()
-                    {
+                    if call_patrol_number(&preset.name).is_some() {
+                        continue;
+                    }
+                    if sidebar_list_row(ui, &preset.name, self.accent) {
                         if let Some(t) = self.active_ptz_target() {
                             self.ptz_stop();
                             self.ptz.goto_preset(t, preset.id);
+                        }
+                    }
+                }
+            });
+    }
+
+    fn sidebar_patrols_list(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.active_ptz_target() else {
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            if ui
+                .small_button(icons::ARROW_CLOCKWISE)
+                .on_hover_text("Refresh patrols from camera")
+                .clicked()
+            {
+                self.ptz.refresh_presets(target.clone());
+                self.ptz.refresh_patrols(target.clone());
+            }
+            match patrol_choices(
+                &self.ptz.preset_status(&target),
+                &self.ptz.patrol_status(&target),
+            ) {
+                None => {
+                    if matches!(self.ptz.preset_status(&target), PresetListStatus::Idle) {
+                        self.ptz.fetch_presets(target.clone());
+                    }
+                    if matches!(self.ptz.patrol_status(&target), PatrolListStatus::Idle) {
+                        self.ptz.fetch_patrols(target.clone());
+                    }
+                    ui.ctx().request_repaint();
+                    ui.label(
+                        egui::RichText::new("Loading…")
+                            .small()
+                            .color(Color32::from_rgb(160, 160, 160)),
+                    );
+                }
+                Some(list) => {
+                    ui.label(
+                        egui::RichText::new(format!("{} patrols", list.len()))
+                            .small()
+                            .color(Color32::from_rgb(140, 160, 140)),
+                    );
+                }
+            }
+        });
+
+        let Some(patrols) = patrol_choices(
+            &self.ptz.preset_status(&target),
+            &self.ptz.patrol_status(&target),
+        ) else {
+            return;
+        };
+
+        if patrols.is_empty() {
+            if let PatrolListStatus::Error(err) = self.ptz.patrol_status(&target) {
+                ui.label(
+                    egui::RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(255, 140, 120)),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("No configured patrols on camera")
+                        .small()
+                        .color(Color32::from_rgb(140, 140, 140)),
+                );
+            }
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("ptz_patrols")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for patrol in &patrols {
+                    if sidebar_list_row(ui, &patrol.name, self.accent) {
+                        if let Some(t) = self.active_ptz_target() {
+                            self.ptz_stop();
+                            if let Some(preset) = patrol.preset_id {
+                                self.ptz.goto_preset(t, preset);
+                            } else {
+                                self.ptz.start_patrol(t, patrol.id);
+                            }
                         }
                     }
                 }
@@ -1337,7 +1362,12 @@ impl ViewerApp {
         let text = self.stats.summary_line(streams, &view_name, layout);
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(text).monospace().size(12.0));
+            ui.label(
+                egui::RichText::new(text)
+                    .monospace()
+                    .size(12.0)
+                    .color(theme::MUTED),
+            );
             if self.paused {
                 ui.separator();
                 ui.colored_label(Color32::from_rgb(255, 180, 80), "background pause");
@@ -1716,20 +1746,20 @@ impl ViewerApp {
 
         // Always show the name on offline / reconnecting cells; otherwise on hover/select.
         if hovered || selected || offline || self.paused {
-            let bar_h = 22.0;
+            let bar_h = 24.0;
             let bar = Rect::from_min_max(egui::pos2(cell.min.x, cell.max.y - bar_h), cell.max);
             ui.painter()
-                .rect_filled(bar, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
+                .rect_filled(bar, 0.0, Color32::from_rgba_unmultiplied(6, 8, 12, 188));
             let label = if selected && cam.ptz.is_some() {
                 format!("{}  {}", cam.name, icons::CROSSHAIR)
             } else {
                 cam.name.clone()
             };
             ui.painter().text(
-                bar.left_center() + Vec2::new(8.0, 0.0),
+                bar.left_center() + Vec2::new(10.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 label,
-                self.scaled_font(12.0),
+                self.scaled_font(12.5),
                 if selected {
                     selection_border(cam.ptz.is_some())
                 } else {
@@ -1837,24 +1867,20 @@ impl ViewerApp {
                 if !self.aux_window_fullscreen {
                     self.aux_fs_toolbar_reveal = false;
                     egui::TopBottomPanel::top("aux_toolbar")
+                        .show_separator_line(false)
                         .frame(
-                            egui::Frame::NONE
-                                .fill(PANEL_BG)
-                                .inner_margin(egui::Margin::symmetric(8, 4)),
+                            theme::panel_frame(),
                         )
                         .show(ctx, |ui| {
                             self.toolbar(ui, aux_view, true);
                         });
 
-                    if self.sidebar_open {
-                        self.show_resizable_camera_sidebar(ctx, aux_view, true, "aux_cameras_side");
-                    }
+                    self.show_resizable_camera_sidebar(ctx, aux_view, true, "aux_cameras_side");
                 } else if Self::update_fs_toolbar_reveal(&mut self.aux_fs_toolbar_reveal, ctx) {
                     egui::TopBottomPanel::top("aux_toolbar_fs")
+                        .show_separator_line(false)
                         .frame(
-                            egui::Frame::NONE
-                                .fill(PANEL_BG)
-                                .inner_margin(egui::Margin::symmetric(8, 4)),
+                            theme::panel_frame(),
                         )
                         .show(ctx, |ui| {
                             self.toolbar(ui, aux_view, true);
@@ -1866,9 +1892,7 @@ impl ViewerApp {
 
                 egui::CentralPanel::default()
                     .frame(
-                        egui::Frame::NONE
-                            .fill(CANVAS_BG)
-                            .inner_margin(egui::Margin::ZERO),
+                        theme::canvas_frame(),
                     )
                     .show(ctx, |ui| {
                         let full = ui.max_rect();
@@ -1911,11 +1935,7 @@ impl ViewerApp {
         let layout = self.views.view(view_idx).layout;
         let cols = layout.cols();
         let rows = layout.rows();
-        let gap = if (!is_aux && self.window_fullscreen) || (is_aux && self.aux_window_fullscreen) {
-            0.0
-        } else {
-            2.0
-        };
+        let gap = 0.0;
         let cell_w = (full.width() - gap * (cols as f32 + 1.0)) / cols as f32;
         let cell_h = (full.height() - gap * (rows as f32 + 1.0)) / rows as f32;
 
@@ -2005,7 +2025,7 @@ impl ViewerApp {
                     egui::Align2::CENTER_CENTER,
                     "Drop camera here",
                     self.scaled_font(13.0),
-                    Color32::from_rgb(90, 95, 105),
+                    theme::MUTED,
                 );
                 if screen_focused && pad_focus == Some(i) {
                     ui.painter().rect_stroke(
@@ -2325,6 +2345,76 @@ fn fitted_rect(cell: Rect, video_aspect: f32, fit: FitMode) -> Rect {
             }
         }
     }
+}
+
+struct PatrolChoice {
+    id: u32,
+    name: String,
+    preset_id: Option<u32>,
+}
+
+/// `None` while presets or patrols are still loading.
+fn patrol_choices(
+    presets: &PresetListStatus,
+    patrols: &PatrolListStatus,
+) -> Option<Vec<PatrolChoice>> {
+    let preset_list = match presets {
+        PresetListStatus::Ready(list) => list.as_slice(),
+        PresetListStatus::Error(_) => &[],
+        PresetListStatus::Idle | PresetListStatus::Loading => return None,
+    };
+    let patrol_list = match patrols {
+        PatrolListStatus::Ready(list) => list.as_slice(),
+        PatrolListStatus::Error(_) => &[],
+        PatrolListStatus::Idle | PatrolListStatus::Loading => return None,
+    };
+
+    let mut by_id = std::collections::BTreeMap::<u32, PatrolChoice>::new();
+    for patrol in patrol_list {
+        by_id.insert(
+            patrol.id,
+            PatrolChoice {
+                id: patrol.id,
+                name: patrol.name.clone(),
+                preset_id: None,
+            },
+        );
+    }
+    for preset in preset_list {
+        if let Some(id) = call_patrol_number(&preset.name) {
+            by_id.insert(
+                id,
+                PatrolChoice {
+                    id,
+                    name: format!("Patrol {id}"),
+                    preset_id: Some(preset.id),
+                },
+            );
+        }
+    }
+    Some(by_id.into_values().collect())
+}
+
+fn sidebar_list_row(ui: &mut egui::Ui, label: &str, accent: Color32) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6.0, theme::ROW_HOVER);
+    }
+    ui.painter().text(
+        rect.left_center() + Vec2::new(6.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        if response.hovered() {
+            accent
+        } else {
+            Color32::from_rgb(220, 220, 220)
+        },
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn format_download_bytes(n: u64) -> String {

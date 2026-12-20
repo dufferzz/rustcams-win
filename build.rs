@@ -4,6 +4,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-changed=assets/alert.mp3");
     println!("cargo:rerun-if-changed=assets/kim.mp3");
+    println!("cargo:rerun-if-changed=assets/fonts/Inter-Regular.ttf");
+    println!("cargo:rerun-if-changed=assets/fonts/Inter-SemiBold.ttf");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();

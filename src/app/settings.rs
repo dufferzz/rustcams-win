@@ -3,7 +3,7 @@ use super::ViewerApp;
 use crate::config::{AppConfig, NvrConfig, StreamType};
 use crate::layout::FitMode;
 use eframe::egui;
-use egui::{Color32, Stroke};
+use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,11 +21,59 @@ pub(super) enum SettingsTab {
     About,
 }
 
+/// Typed decode-width fields. These stay separate from the live stream tiers
+/// until the user presses Enter or Apply.
+#[derive(Debug, Clone)]
+pub(super) struct DecodeWidthDrafts {
+    pub decode_1: String,
+    pub decode_1_hd: String,
+    pub decode_2: String,
+    pub decode_2_hd: String,
+    pub decode_2x2: String,
+    pub decode_2x2_hd: String,
+    pub decode_3x3: String,
+    pub decode_4x4: String,
+    pub decode_5x5: String,
+    pub decode_6x5: String,
+    pub decode_6x6: String,
+}
+
+impl DecodeWidthDrafts {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_values(
+        decode_1: i32,
+        decode_1_hd: i32,
+        decode_2: i32,
+        decode_2_hd: i32,
+        decode_2x2: i32,
+        decode_2x2_hd: i32,
+        decode_3x3: i32,
+        decode_4x4: i32,
+        decode_5x5: i32,
+        decode_6x5: i32,
+        decode_6x6: i32,
+    ) -> Self {
+        Self {
+            decode_1: decode_1.to_string(),
+            decode_1_hd: decode_1_hd.to_string(),
+            decode_2: decode_2.to_string(),
+            decode_2_hd: decode_2_hd.to_string(),
+            decode_2x2: decode_2x2.to_string(),
+            decode_2x2_hd: decode_2x2_hd.to_string(),
+            decode_3x3: decode_3x3.to_string(),
+            decode_4x4: decode_4x4.to_string(),
+            decode_5x5: decode_5x5.to_string(),
+            decode_6x5: decode_6x5.to_string(),
+            decode_6x6: decode_6x6.to_string(),
+        }
+    }
+}
+
 /// Default selection / outline blue (`rgb(140, 200, 255)`).
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(140, 200, 255);
-pub const PANEL_BG: Color32 = Color32::from_rgb(14, 16, 20);
-pub const CANVAS_BG: Color32 = Color32::from_rgb(8, 9, 12);
-pub const STATUS_BG: Color32 = Color32::from_rgb(16, 18, 22);
+pub const PANEL_BG: Color32 = Color32::from_rgb(16, 18, 23);
+pub const CANVAS_BG: Color32 = Color32::from_rgb(7, 8, 11);
+pub const STATUS_BG: Color32 = Color32::from_rgb(13, 15, 19);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryGroup {
@@ -48,7 +96,9 @@ pub struct UiPrefs {
     pub ui_scale: f32,
     #[serde(default = "default_true")]
     pub camera_list_open: bool,
+    /// Kept so existing `ui.toml` files still load; the sidebar stays open.
     #[serde(default = "default_true")]
+    #[allow(dead_code)]
     pub sidebar_open: bool,
     /// Camera library side panel width (pixels).
     #[serde(default = "default_sidebar_width")]
@@ -165,8 +215,6 @@ pub fn clamp_ui_scale(s: f32) -> f32 {
     s.clamp(0.75, 1.75)
 }
 
-const BASE_FONT_SIZE: f32 = 14.0;
-const BASE_ICON_SIZE: f32 = 16.0;
 
 pub fn default_w1() -> i32 {
     640
@@ -304,61 +352,7 @@ pub fn mix_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
 
 impl ViewerApp {
     pub(super) fn apply_accent_visuals(&self, ctx: &egui::Context) {
-        let accent = self.accent;
-        let [r, g, b, _] = accent.to_array();
-        let fill = Color32::from_rgba_unmultiplied(r, g, b, 70);
-        let mut v = egui::Visuals::dark();
-        v.dark_mode = true;
-        v.panel_fill = PANEL_BG;
-        v.window_fill = Color32::from_rgb(20, 22, 26);
-        v.extreme_bg_color = CANVAS_BG;
-        v.faint_bg_color = Color32::from_rgb(28, 30, 36);
-        v.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 22, 26);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(32, 36, 42);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(42, 48, 56);
-        v.widgets.active.bg_fill = Color32::from_rgb(48, 54, 64);
-        v.widgets.open.bg_fill = Color32::from_rgb(32, 36, 42);
-        v.selection.bg_fill = fill;
-        v.selection.stroke = Stroke::new(1.0_f32, accent);
-        v.hyperlink_color = accent;
-        v.widgets.hovered.bg_stroke.color = accent;
-        v.widgets.active.bg_stroke.color = accent;
-        ctx.set_visuals(v);
-        self.apply_ui_type_scale(ctx);
-    }
-
-    /// Apply Display → UI scale to egui text styles and hit targets.
-    pub(super) fn apply_ui_type_scale(&self, ctx: &egui::Context) {
-        let scale = clamp_ui_scale(self.ui_scale);
-        let font = BASE_FONT_SIZE * scale;
-        let icon = BASE_ICON_SIZE * scale;
-        let mut style = (*ctx.style()).clone();
-        style.text_styles = [
-            (
-                egui::TextStyle::Small,
-                egui::FontId::new(font * 0.85, egui::FontFamily::Proportional),
-            ),
-            (
-                egui::TextStyle::Body,
-                egui::FontId::new(font, egui::FontFamily::Proportional),
-            ),
-            (
-                egui::TextStyle::Button,
-                egui::FontId::new(icon, egui::FontFamily::Proportional),
-            ),
-            (
-                egui::TextStyle::Heading,
-                egui::FontId::new(font * 1.3, egui::FontFamily::Proportional),
-            ),
-            (
-                egui::TextStyle::Monospace,
-                egui::FontId::new(font, egui::FontFamily::Monospace),
-            ),
-        ]
-        .into();
-        style.spacing.interact_size = egui::vec2(18.0 * scale, 18.0 * scale);
-        style.spacing.button_padding = egui::vec2(4.0 * scale, 2.0 * scale);
-        ctx.set_style(style);
+        super::theme::apply(ctx, self.accent, self.ui_scale);
     }
 
     /// Scale a hardcoded label/icon size by the Display UI scale.
@@ -373,7 +367,7 @@ impl ViewerApp {
             outline_width: self.outline_width,
             ui_scale: clamp_ui_scale(self.ui_scale),
             camera_list_open: self.camera_list_open,
-            sidebar_open: self.sidebar_open,
+            sidebar_open: true,
             sidebar_width: clamp_sidebar_width(self.sidebar_width),
             sidebar_controls_height: clamp_sidebar_controls_height(self.sidebar_controls_height),
             last_view: Some(self.views.active_view().name.clone()),
@@ -645,32 +639,68 @@ impl ViewerApp {
         let mut save_anpr = false;
         let mut save_ui = false;
         egui::Window::new(icons::labeled(icons::GEAR, "Settings"))
+            .id(egui::Id::new("settings_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(480.0)
-            .default_height(560.0)
+            .default_width(680.0)
+            .default_height(600.0)
+            .min_width(520.0)
+            .min_height(400.0)
+            .max_width(760.0)
+            .max_height(820.0)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Nvr, "NVR");
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Gates, "Gates");
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Anpr, "ANPR");
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Display, "Display");
-                    ui.selectable_value(
-                        &mut self.settings_tab,
-                        SettingsTab::Controller,
-                        "Controller",
+                let nav_w = 148.0;
+                let gap = 8.0;
+                let height = ui.available_height().clamp(360.0, 780.0);
+                let body_w = (ui.available_width() - nav_w - gap * 2.0 - 6.0).clamp(280.0, 580.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(nav_w, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(nav_w);
+                            ui.set_max_width(nav_w);
+                            ui.add_space(2.0);
+                            let tabs = [
+                                (SettingsTab::Nvr, icons::HARD_DRIVES, "NVR"),
+                                (SettingsTab::Gates, icons::DOOR_OPEN, "Gates"),
+                                (SettingsTab::Anpr, icons::IDENTIFICATION_CARD, "ANPR"),
+                                (SettingsTab::Display, icons::MONITOR, "Display"),
+                                (SettingsTab::Controller, icons::GAME_CONTROLLER, "Controller"),
+                                (SettingsTab::Diagnostics, icons::BUG, "Diagnostics"),
+                                (SettingsTab::About, icons::INFO, "About"),
+                            ];
+                            for (tab, icon, label) in tabs {
+                                if super::theme::nav_item(
+                                    ui,
+                                    self.settings_tab == tab,
+                                    icon,
+                                    label,
+                                    self.accent,
+                                )
+                                .clicked()
+                                {
+                                    self.settings_tab = tab;
+                                }
+                                ui.add_space(2.0);
+                            }
+                        },
                     );
-                    ui.selectable_value(
-                        &mut self.settings_tab,
-                        SettingsTab::Diagnostics,
-                        "Diagnostics",
-                    );
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::About, "About");
-                });
-                ui.separator();
-                ui.add_space(6.0);
-
+                    ui.add_space(gap);
+                    ui.separator();
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(body_w, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(body_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_body")
+                        .auto_shrink([false, false])
+                        .max_width(body_w)
+                        .show(ui, |ui| {
+                            ui.set_max_width(body_w);
                 match self.settings_tab {
                     SettingsTab::Diagnostics => {
                 ui.heading("Diagnostics");
@@ -1135,25 +1165,28 @@ impl ViewerApp {
                 ui.heading("Grid decode width");
                 ui.label(
                     egui::RichText::new(
-                        "Max pixels on the long edge after scale. Dense grids stay on substreams.",
+                        "Max pixels on the long edge after scale. Dense grids stay on substreams. Type a value, then press Enter or Apply.",
                     )
                     .small()
                     .weak(),
                 );
-                let mut wchg = false;
-                wchg |= decode_slider(ui, "1×1", &mut self.decode_1);
-                wchg |= decode_slider(ui, "1×1 HD", &mut self.decode_1_hd);
-                wchg |= decode_slider(ui, "2 stacked", &mut self.decode_2);
-                wchg |= decode_slider(ui, "2 stacked HD", &mut self.decode_2_hd);
-                wchg |= decode_slider(ui, "2×2", &mut self.decode_2x2);
-                wchg |= decode_slider(ui, "2×2 HD", &mut self.decode_2x2_hd);
-                wchg |= decode_slider(ui, "3×3", &mut self.decode_3x3);
-                wchg |= decode_slider(ui, "4×4", &mut self.decode_4x4);
-                wchg |= decode_slider(ui, "5×5", &mut self.decode_5x5);
-                wchg |= decode_slider(ui, "6×5", &mut self.decode_6x5);
-                wchg |= decode_slider(ui, "6×6", &mut self.decode_6x6);
-                if wchg {
-                    save_ui = true;
+                let mut enter_apply = false;
+                enter_apply |= decode_width_field(ui, "1×1", &mut self.decode_width_drafts.decode_1);
+                enter_apply |= decode_width_field(ui, "1×1 HD", &mut self.decode_width_drafts.decode_1_hd);
+                enter_apply |= decode_width_field(ui, "2 stacked", &mut self.decode_width_drafts.decode_2);
+                enter_apply |= decode_width_field(ui, "2 stacked HD", &mut self.decode_width_drafts.decode_2_hd);
+                enter_apply |= decode_width_field(ui, "2×2", &mut self.decode_width_drafts.decode_2x2);
+                enter_apply |= decode_width_field(ui, "2×2 HD", &mut self.decode_width_drafts.decode_2x2_hd);
+                enter_apply |= decode_width_field(ui, "3×3", &mut self.decode_width_drafts.decode_3x3);
+                enter_apply |= decode_width_field(ui, "4×4", &mut self.decode_width_drafts.decode_4x4);
+                enter_apply |= decode_width_field(ui, "5×5", &mut self.decode_width_drafts.decode_5x5);
+                enter_apply |= decode_width_field(ui, "6×5", &mut self.decode_width_drafts.decode_6x5);
+                enter_apply |= decode_width_field(ui, "6×6", &mut self.decode_width_drafts.decode_6x6);
+                ui.add_space(6.0);
+                if ui.button("Apply decode widths").clicked() || enter_apply {
+                    if self.apply_decode_width_drafts() {
+                        save_ui = true;
+                    }
                 }
 
                 ui.add_space(12.0);
@@ -1254,6 +1287,7 @@ impl ViewerApp {
                     self.decode_5x5 = default_w5();
                     self.decode_6x5 = default_w6x5();
                     self.decode_6x6 = default_w6();
+                    self.sync_decode_width_drafts();
                     save_ui = true;
                 }
                     }
@@ -1428,6 +1462,10 @@ impl ViewerApp {
                 }
                     }
                 }
+                        });
+                        },
+                    );
+                    });
             });
         if self.anpr_draft != anpr_before {
             self.schedule_anpr_persist();
@@ -1506,20 +1544,92 @@ fn axis_row(ui: &mut egui::Ui, label: &str, axes: &[(&str, f32)], deadzone: f32)
     });
 }
 
-fn decode_slider(ui: &mut egui::Ui, label: &str, value: &mut i32) -> bool {
-    let mut v = *value as f32;
-    let resp = ui.add(
-        egui::Slider::new(&mut v, 160.0..=1920.0)
-            .text(label)
-            .suffix(" px")
-            .integer(),
-    );
-    if resp.changed() {
-        *value = clamp_decode_width(v as i32);
-        true
-    } else {
-        false
+fn decode_width_field(ui: &mut egui::Ui, label: &str, draft: &mut String) -> bool {
+    let mut apply = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let resp = ui.add(
+            egui::TextEdit::singleline(draft)
+                .desired_width(64.0)
+                .hint_text("px"),
+        );
+        ui.label("px");
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        }
+    });
+    apply
+}
+
+impl ViewerApp {
+    pub(super) fn sync_decode_width_drafts(&mut self) {
+        self.decode_width_drafts = DecodeWidthDrafts::from_values(
+            self.decode_1,
+            self.decode_1_hd,
+            self.decode_2,
+            self.decode_2_hd,
+            self.decode_2x2,
+            self.decode_2x2_hd,
+            self.decode_3x3,
+            self.decode_4x4,
+            self.decode_5x5,
+            self.decode_6x5,
+            self.decode_6x6,
+        );
     }
+
+    fn apply_decode_width_drafts(&mut self) -> bool {
+        let next = [
+            parse_decode_width(&self.decode_width_drafts.decode_1, self.decode_1),
+            parse_decode_width(&self.decode_width_drafts.decode_1_hd, self.decode_1_hd),
+            parse_decode_width(&self.decode_width_drafts.decode_2, self.decode_2),
+            parse_decode_width(&self.decode_width_drafts.decode_2_hd, self.decode_2_hd),
+            parse_decode_width(&self.decode_width_drafts.decode_2x2, self.decode_2x2),
+            parse_decode_width(&self.decode_width_drafts.decode_2x2_hd, self.decode_2x2_hd),
+            parse_decode_width(&self.decode_width_drafts.decode_3x3, self.decode_3x3),
+            parse_decode_width(&self.decode_width_drafts.decode_4x4, self.decode_4x4),
+            parse_decode_width(&self.decode_width_drafts.decode_5x5, self.decode_5x5),
+            parse_decode_width(&self.decode_width_drafts.decode_6x5, self.decode_6x5),
+            parse_decode_width(&self.decode_width_drafts.decode_6x6, self.decode_6x6),
+        ];
+        let changed = next
+            != [
+                self.decode_1,
+                self.decode_1_hd,
+                self.decode_2,
+                self.decode_2_hd,
+                self.decode_2x2,
+                self.decode_2x2_hd,
+                self.decode_3x3,
+                self.decode_4x4,
+                self.decode_5x5,
+                self.decode_6x5,
+                self.decode_6x6,
+            ];
+        self.decode_1 = next[0];
+        self.decode_1_hd = next[1];
+        self.decode_2 = next[2];
+        self.decode_2_hd = next[3];
+        self.decode_2x2 = next[4];
+        self.decode_2x2_hd = next[5];
+        self.decode_3x3 = next[6];
+        self.decode_4x4 = next[7];
+        self.decode_5x5 = next[8];
+        self.decode_6x5 = next[9];
+        self.decode_6x6 = next[10];
+        self.sync_decode_width_drafts();
+        changed
+    }
+}
+
+fn parse_decode_width(draft: &str, fallback: i32) -> i32 {
+    draft
+        .trim()
+        .trim_end_matches("px")
+        .trim()
+        .parse::<i32>()
+        .map(clamp_decode_width)
+        .unwrap_or(fallback)
 }
 
 /// Seed NVR edit fields from loaded `cameras.toml`.

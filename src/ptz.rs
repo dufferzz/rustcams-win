@@ -36,6 +36,20 @@ pub struct PtzPreset {
     pub name: String,
 }
 
+/// One configured patrol from `GET …/patrols`.
+#[derive(Debug, Clone)]
+pub struct PtzPatrol {
+    pub id: u32,
+    pub name: String,
+}
+
+/// Hikvision special presets named `Call patrol N` start patrol N.
+pub fn call_patrol_number(name: &str) -> Option<u32> {
+    let lower = name.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("call patrol ")?;
+    rest.parse().ok().filter(|n| *n > 0)
+}
+
 /// Idle-return (park) action from `GET …/parkaction`.
 #[derive(Debug, Clone)]
 pub struct ParkAction {
@@ -63,6 +77,15 @@ pub enum PresetListStatus {
     Error(String),
 }
 
+/// Async snapshot of the last patrol-list fetch for a PTZ target.
+#[derive(Debug, Clone)]
+pub enum PatrolListStatus {
+    Idle,
+    Loading,
+    Ready(Vec<PtzPatrol>),
+    Error(String),
+}
+
 #[derive(Default)]
 struct PresetFetchState {
     /// `host|channel` of the request in flight / last completed.
@@ -81,6 +104,27 @@ enum PresetListStatusInner {
 }
 
 impl Default for PresetListStatusInner {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Default)]
+struct PatrolFetchState {
+    key: String,
+    status: PatrolListStatusInner,
+    gen: u64,
+}
+
+#[derive(Clone)]
+enum PatrolListStatusInner {
+    Idle,
+    Loading,
+    Ready(Vec<PtzPatrol>),
+    Error(String),
+}
+
+impl Default for PatrolListStatusInner {
     fn default() -> Self {
         Self::Idle
     }
@@ -148,6 +192,7 @@ struct Shared {
     cv: Condvar,
     sessions: Mutex<HashMap<String, Arc<Mutex<DigestSession>>>>,
     presets: Mutex<PresetFetchState>,
+    patrols: Mutex<PatrolFetchState>,
     park: Mutex<ParkFetchState>,
     /// Working (host, ISAPI root) after the first successful PTZ call.
     route: Mutex<HashMap<String, (PtzTarget, String)>>,
@@ -170,6 +215,7 @@ impl PtzWorker {
             cv: Condvar::new(),
             sessions: Mutex::new(HashMap::new()),
             presets: Mutex::new(PresetFetchState::default()),
+            patrols: Mutex::new(PatrolFetchState::default()),
             park: Mutex::new(ParkFetchState::default()),
             route: Mutex::new(HashMap::new()),
             focus_route: Mutex::new(HashMap::new()),
@@ -242,6 +288,63 @@ impl PtzWorker {
             PresetListStatusInner::Loading => PresetListStatus::Loading,
             PresetListStatusInner::Ready(list) => PresetListStatus::Ready(list.clone()),
             PresetListStatusInner::Error(err) => PresetListStatus::Error(err.clone()),
+        }
+    }
+
+    /// Fetch `GET …/patrols` in the background. Empty patrol slots are omitted.
+    pub fn fetch_patrols(&self, target: PtzTarget) {
+        let key = Self::preset_key(&target);
+        let gen = {
+            let mut g = self.shared.patrols.lock();
+            if g.key == key && matches!(g.status, PatrolListStatusInner::Loading) {
+                return;
+            }
+            g.key = key.clone();
+            g.status = PatrolListStatusInner::Loading;
+            g.gen = g.gen.wrapping_add(1);
+            g.gen
+        };
+
+        let shared = Arc::clone(&self.shared);
+        thread::Builder::new()
+            .name("ptz-patrols".into())
+            .spawn(move || {
+                let result = digest_ptz(&shared, "GET", &target, "patrols", None, "")
+                    .and_then(|(_status, body)| parse_ptz_patrols(&body));
+
+                let mut g = shared.patrols.lock();
+                if g.gen != gen || g.key != key {
+                    return;
+                }
+                g.status = match result {
+                    Ok(list) => PatrolListStatusInner::Ready(list),
+                    Err(err) => PatrolListStatusInner::Error(err.to_string()),
+                };
+            })
+            .ok();
+    }
+
+    /// Force a fresh patrol fetch even if one is already cached/loading.
+    pub fn refresh_patrols(&self, target: PtzTarget) {
+        {
+            let mut g = self.shared.patrols.lock();
+            g.key.clear();
+            g.status = PatrolListStatusInner::Idle;
+        }
+        self.fetch_patrols(target);
+    }
+
+    pub fn patrol_status(&self, target: &PtzTarget) -> PatrolListStatus {
+        let key = Self::preset_key(target);
+        let g = self.shared.patrols.lock();
+        if g.key != key {
+            return PatrolListStatus::Idle;
+        }
+        match &g.status {
+            PatrolListStatusInner::Idle => PatrolListStatus::Idle,
+            PatrolListStatusInner::Loading => PatrolListStatus::Loading,
+            PatrolListStatusInner::Ready(list) => PatrolListStatus::Ready(list.clone()),
+            PatrolListStatusInner::Error(err) => PatrolListStatus::Error(err.clone()),
         }
     }
 
@@ -1385,6 +1488,90 @@ fn parse_ptz_presets(xml: &str) -> anyhow::Result<Vec<PtzPreset>> {
     Ok(presets)
 }
 
+fn parse_ptz_patrols(xml: &str) -> anyhow::Result<Vec<PtzPatrol>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut patrols = Vec::new();
+    let mut buf = Vec::new();
+    let mut path: Vec<String> = Vec::new();
+    let mut in_patrol = false;
+    let mut cur_id: Option<u32> = None;
+    let mut cur_name: Option<String> = None;
+    let mut enabled = true;
+    let mut steps = 0u32;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = xml_local_name(e.name().as_ref());
+                if local == "PTZPatrol" {
+                    in_patrol = true;
+                    cur_id = None;
+                    cur_name = None;
+                    enabled = true;
+                    steps = 0;
+                }
+                if in_patrol && local == "PatrolSequence" {
+                    steps = steps.saturating_add(1);
+                }
+                path.push(local);
+            }
+            Ok(Event::End(e)) => {
+                let local = xml_local_name(e.name().as_ref());
+                if local == "PTZPatrol" && in_patrol {
+                    if enabled && steps > 0 {
+                        if let Some(id) = cur_id {
+                            let name = cur_name
+                                .take()
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| format!("Patrol {id}"));
+                            patrols.push(PtzPatrol { id, name });
+                        }
+                    }
+                    in_patrol = false;
+                }
+                if path.last().map(|s| s.as_str()) == Some(local.as_str()) {
+                    path.pop();
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if !in_patrol || path.is_empty() {
+                    continue;
+                }
+                let text = t.unescape().unwrap_or_default().into_owned();
+                if text.is_empty() {
+                    continue;
+                }
+                let leaf = path[path.len() - 1].as_str();
+                let parent = path
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|i| path.get(i))
+                    .map(|s| s.as_str());
+                match (parent, leaf) {
+                    (Some("PTZPatrol"), "id") => cur_id = text.parse().ok(),
+                    (Some("PTZPatrol"), "patrolName") => cur_name = Some(text),
+                    (Some("PTZPatrol"), "enabled") => {
+                        enabled = !matches!(text.as_str(), "false" | "0");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => anyhow::bail!(
+                "patrol XML parse error at {}: {e}",
+                reader.buffer_position()
+            ),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    patrols.sort_by_key(|p| p.id);
+    Ok(patrols)
+}
+
 fn xml_local_name(qname: &[u8]) -> String {
     let s = String::from_utf8_lossy(qname);
     s.rsplit('}')
@@ -1457,6 +1644,44 @@ mod tests {
         assert_eq!(list[0].name, "Gate");
         assert_eq!(list[1].id, 10);
         assert_eq!(list[1].name, "Parking");
+    }
+
+    #[test]
+    fn parses_configured_patrols_and_skips_empty_slots() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<PTZPatrolList version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">
+<PTZPatrol>
+<id>1</id>
+<patrolName>Patrol201
+</patrolName>
+<PatrolSequenceList>
+<PatrolSequence>
+<presetID>1</presetID>
+<seqSpeed>35</seqSpeed>
+<delay>120000</delay>
+</PatrolSequence>
+</PatrolSequenceList>
+</PTZPatrol>
+<PTZPatrol>
+<id>2</id>
+<patrolName>Patrol202
+</patrolName>
+<PatrolSequenceList>
+</PatrolSequenceList>
+</PTZPatrol>
+</PTZPatrolList>"#;
+        let list = parse_ptz_patrols(xml).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, 1);
+        assert_eq!(list[0].name, "Patrol201");
+    }
+
+    #[test]
+    fn parses_call_patrol_preset_names() {
+        assert_eq!(call_patrol_number("Call patrol 1"), Some(1));
+        assert_eq!(call_patrol_number("Call patrol 4"), Some(4));
+        assert_eq!(call_patrol_number("One-touch patrol"), None);
+        assert_eq!(call_patrol_number("Preset 35"), None);
     }
 
     #[test]
