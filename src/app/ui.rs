@@ -1829,6 +1829,9 @@ impl ViewerApp {
                         self.aux_window_fullscreen = false;
                     }
                 }
+                if self.aux_focused {
+                    self.handle_window_hotkeys(ctx, true);
+                }
 
                 let aux_view = self.aux_view;
                 if !self.aux_window_fullscreen {

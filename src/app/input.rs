@@ -33,6 +33,33 @@ impl ViewerApp {
         if self.pending_gate_confirm && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.pending_gate_confirm = false;
             self.open_gates();
+            return;
+        }
+        if ctx.input(|i| i.focused) {
+            self.handle_window_hotkeys(ctx, false);
+        }
+    }
+
+    /// F11 toggles OS fullscreen. Enter shows the selected camera as 1×1.
+    pub(super) fn handle_window_hotkeys(&mut self, ctx: &egui::Context, aux: bool) {
+        if self.keyboard_grid_nav_blocked(ctx) || ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            if aux {
+                self.aux_window_fullscreen = !self.aux_window_fullscreen;
+            } else {
+                let on = !self.window_fullscreen;
+                self.set_window_fullscreen(ctx, on);
+            }
+        }
+        let cam_fs = if aux {
+            self.aux_fullscreen_slot.is_some()
+        } else {
+            self.fullscreen_slot.is_some()
+        };
+        if !cam_fs && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.promote_focused_camera_to_single(aux);
         }
     }
     /// Poll keyboard + DualShock axes into a continuous PTZ command.
@@ -479,6 +506,44 @@ impl ViewerApp {
             self.select_camera(&id);
             self.enter_fullscreen_at(view_idx, idx, aux);
         }
+    }
+
+    /// Show the focused grid camera as a single pane, without camera or OS fullscreen.
+    fn promote_focused_camera_to_single(&mut self, aux: bool) {
+        if aux {
+            self.ensure_aux_pad_focus();
+        } else {
+            self.ensure_pad_focus();
+        }
+        let view_idx = if aux {
+            self.aux_view
+        } else {
+            self.views.active
+        };
+        let idx = if aux {
+            self.aux_pad_focus_slot
+        } else {
+            self.pad_focus_slot
+        };
+        let Some(idx) = idx else {
+            return;
+        };
+        let Some(cam_id) = self.views.view(view_idx).slots.get(idx).cloned().flatten() else {
+            return;
+        };
+        if idx != 0 {
+            self.views.view_mut(view_idx).slots.swap(0, idx);
+            self.views.mark_dirty();
+        }
+        if self.views.view(view_idx).layout != crate::layout::Layout::One {
+            self.set_layout_at(view_idx, crate::layout::Layout::One);
+        }
+        if aux {
+            self.aux_pad_focus_slot = Some(0);
+        } else {
+            self.pad_focus_slot = Some(0);
+        }
+        self.select_camera(&cam_id);
     }
 }
 

@@ -55,7 +55,7 @@ Put `cameras.toml` next to the AppImage, pass the path as the first argument, or
 Publish a GitHub release (tag must already exist):
 
 ```bash
-gh release create v0.3.13 \
+gh release create v0.3.14 \
   dist/Citadel_CCTV-linux-x86_64.AppImage \
   dist/Citadel_CCTV-linux-x86_64.AppImage.sha256
 ```
@@ -293,11 +293,11 @@ Deep dive: [docs/streaming.md](docs/streaming.md).
 | Fit mode | Settings — Contain / Cover / Fill |
 | HD | Toolbar toggle — main `…01` / `101` vs sub `…02` / `102` (1 / 2 / 2×2 only; denser grids force sub) |
 | Assign camera | Drag from left list onto a cell, or click a list camera to replace the selected cell |
-| Select camera | Click a cell (or the library) — green border if PTZ, red if not. D-pad or arrow keys move this on the grid. Down from the last row opens the next view that has cameras (same column, first row); Up from the first row opens the previous. Cross/X confirms (camera fullscreen) |
+| Select camera | Click a cell (or the library) — green border if PTZ, red if not. D-pad or arrow keys move this on the grid. Down from the last row opens the next view that has cameras (same column, first row); Up from the first row opens the previous. **Enter** shows the selected camera as 1×1. Cross/X confirms (camera fullscreen) |
 | Reorder | Drag a cell onto another cell (swap) |
 | Clear cell | Right-click, then confirm |
 | Fullscreen | Double-click / Cross(X) / `Esc` / right-click — switches that cam to **direct main** RTSP; keeps PTZ on that cam |
-| Full screen | ⛶ toolbar — true OS/monitor fullscreen; `Esc` / right-click grid / Triangle toggles (after camera FS) |
+| Full screen | ⛶ toolbar or **F11** — true OS/monitor fullscreen; `Esc` / F11 / right-click grid / Triangle toggles (after camera FS) |
 | Settings | ⚙ toolbar — tabs for NVR, gates, ANPR, display, diagnostics |
 | Open gates | Toolbar **Gates** or DualShock **Share**, then confirm (Enter / ✕ / OK). Any other controller button or Cancel aborts. |
 | ANPR watchlist | Settings → **ANPR** — Hikvision `alertStream`, plate list, per-plate sound (`alert` / `kim`). Popup + audio only; no clips saved. |
