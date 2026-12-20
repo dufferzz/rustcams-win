@@ -2369,30 +2369,37 @@ fn patrol_choices(
         PatrolListStatus::Idle | PatrolListStatus::Loading => return None,
     };
 
-    let mut by_id = std::collections::BTreeMap::<u32, PatrolChoice>::new();
-    for patrol in patrol_list {
-        by_id.insert(
-            patrol.id,
-            PatrolChoice {
-                id: patrol.id,
-                name: patrol.name.clone(),
-                preset_id: None,
-            },
-        );
-    }
+    let mut call_presets = std::collections::BTreeMap::<u32, u32>::new();
     for preset in preset_list {
         if let Some(id) = call_patrol_number(&preset.name) {
-            by_id.insert(
-                id,
-                PatrolChoice {
-                    id,
-                    name: format!("Patrol {id}"),
-                    preset_id: Some(preset.id),
-                },
-            );
+            call_presets.insert(id, preset.id);
         }
     }
-    Some(by_id.into_values().collect())
+
+    let mut choices = Vec::new();
+    if !patrol_list.is_empty() {
+        // Camera patrol slots are the source of truth. Call-patrol presets only
+        // start a slot the camera actually lists.
+        for patrol in patrol_list {
+            let preset_id = call_presets.get(&patrol.id).copied();
+            if patrol.configured || preset_id.is_some() {
+                choices.push(PatrolChoice {
+                    id: patrol.id,
+                    name: patrol.name.clone(),
+                    preset_id,
+                });
+            }
+        }
+    } else {
+        for (id, preset_id) in call_presets {
+            choices.push(PatrolChoice {
+                id,
+                name: format!("Patrol {id}"),
+                preset_id: Some(preset_id),
+            });
+        }
+    }
+    Some(choices)
 }
 
 fn sidebar_list_row(ui: &mut egui::Ui, label: &str, accent: Color32) -> bool {

@@ -36,11 +36,13 @@ pub struct PtzPreset {
     pub name: String,
 }
 
-/// One configured patrol from `GET …/patrols`.
+/// One patrol slot from `GET …/patrols`.
 #[derive(Debug, Clone)]
 pub struct PtzPatrol {
     pub id: u32,
     pub name: String,
+    /// True when the slot has at least one patrol sequence step.
+    pub configured: bool,
 }
 
 /// Hikvision special presets named `Call patrol N` start patrol N.
@@ -291,7 +293,8 @@ impl PtzWorker {
         }
     }
 
-    /// Fetch `GET …/patrols` in the background. Empty patrol slots are omitted.
+    /// Fetch `GET …/patrols` in the background. Empty enabled slots are kept so
+    /// the UI can match them to `Call patrol N` presets.
     pub fn fetch_patrols(&self, target: PtzTarget) {
         let key = Self::preset_key(&target);
         let gen = {
@@ -1520,13 +1523,17 @@ fn parse_ptz_patrols(xml: &str) -> anyhow::Result<Vec<PtzPatrol>> {
             Ok(Event::End(e)) => {
                 let local = xml_local_name(e.name().as_ref());
                 if local == "PTZPatrol" && in_patrol {
-                    if enabled && steps > 0 {
+                    if enabled {
                         if let Some(id) = cur_id {
                             let name = cur_name
                                 .take()
                                 .filter(|n| !n.is_empty())
                                 .unwrap_or_else(|| format!("Patrol {id}"));
-                            patrols.push(PtzPatrol { id, name });
+                            patrols.push(PtzPatrol {
+                                id,
+                                name,
+                                configured: steps > 0,
+                            });
                         }
                     }
                     in_patrol = false;
@@ -1647,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_configured_patrols_and_skips_empty_slots() {
+    fn parses_enabled_patrols_and_marks_empty_slots() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
 <PTZPatrolList version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">
 <PTZPatrol>
@@ -1671,9 +1678,13 @@ mod tests {
 </PTZPatrol>
 </PTZPatrolList>"#;
         let list = parse_ptz_patrols(xml).unwrap();
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, 1);
         assert_eq!(list[0].name, "Patrol201");
+        assert!(list[0].configured);
+        assert_eq!(list[1].id, 2);
+        assert_eq!(list[1].name, "Patrol202");
+        assert!(!list[1].configured);
     }
 
     #[test]

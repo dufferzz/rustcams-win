@@ -310,7 +310,7 @@ Deep dive: [docs/streaming.md](docs/streaming.md).
 | PTZ focus | Sidebar **F−** / **F+**, DualShock L1/R1, or `,` / `.` |
 | PTZ home | Sidebar `H` |
 | PTZ presets | Sidebar **Presets** — click a preset to go there |
-| PTZ patrols | Sidebar **Patrols** — shown when the selected camera has a configured patrol; click to start |
+| PTZ patrols | Sidebar **Patrols** — shown when the selected camera has patrols; click to start |
 | PTZ park action | Sidebar **Park On/Off** — idle return to preset/patrol (NVR `PTZCtrlProxy` `parkaction`); click to toggle |
 | PTZ (DualShock 4) | Left stick pan/tilt (D-pad too in camera fullscreen); L2/R2 zoom; L1/R1 focus; D-pad on the grid moves selection and steps into the next or previous camera view past the last or first row; Cross/X = select (camera fullscreen); Triangle = back from camera FS, or toggle OS fullscreen on the grid; Square = patrol 1 |
 
