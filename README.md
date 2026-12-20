@@ -50,12 +50,12 @@ If FUSE is not available, extract-and-run still sets `$APPIMAGE` so the in-app u
 APPIMAGE_EXTRACT_AND_RUN=1 ./Citadel_CCTV-linux-x86_64.AppImage
 ```
 
-Put `cameras.toml` next to the AppImage, pass the path as the first argument, or use `~/.config/citadel-cctv/cameras.toml`. Do not build the release image on Manjaro itself — that glibc is too new for Ubuntu 22.04. This image is not a GitHub Actions artifact.
+Put `cameras.toml` next to the AppImage, pass the path as the first argument, or use `~/.config/citadel-cctv/cameras.toml`. The AppImage carries its own GStreamer plugins and libraries; launch it through the AppImage/`AppRun` so those libraries stay ahead of the host GStreamer install. Do not build the release image on Manjaro itself — that glibc is too new for Ubuntu 22.04. This image is not a GitHub Actions artifact.
 
 Publish a GitHub release (tag must already exist):
 
 ```bash
-gh release create v0.4.0 \
+gh release create v0.4.1 \
   dist/Citadel_CCTV-linux-x86_64.AppImage \
   dist/Citadel_CCTV-linux-x86_64.AppImage.sha256
 ```

@@ -44,7 +44,7 @@ There is **no Tokio/async runtime** for video. Sync Rust on the UI thread drives
 
 On startup (`main.rs` → `ViewerApp::new` → `StreamManager::new`):
 
-1. `configure_bundled_gstreamer()` points at the exe-adjacent `gstreamer/` tree (packaged builds).
+1. `configure_bundled_gstreamer()` points at the exe-adjacent `gstreamer/` tree (packaged builds). On Linux it also prepends the bundled lib directory to `LD_LIBRARY_PATH` and uses a private registry under `~/.cache/citadel-cctv/`, so AppImage plugins load the bundled GStreamer libraries instead of the host copies.
 2. `gst::init()`.
 3. Hardware decoder ranks are adjusted (`prefer_hardware_decoders`) and D3D11 postproc availability is probed (`d3d11_postproc_available`).
 

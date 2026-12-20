@@ -35,6 +35,17 @@ pub(crate) fn configure_bundled_gstreamer() {
     // SAFETY: before gst::init / other threads.
     unsafe { std::env::set_var("GST_REGISTRY_REUSE_PLUGIN_SCANNER", "no") };
 
+    // Plugins are dlopened after startup. Their RUNPATH is the plugin directory,
+    // so bundled libgstbase/libgstreamer must be on LD_LIBRARY_PATH or the
+    // loader binds the host copies. On Manjaro that mixes Ubuntu 1.20 plugins
+    // with host 1.28 libraries and every pipeline fails at create rtspsrc.
+    #[cfg(unix)]
+    if let Some(lib_dir) = plugin_dir.parent() {
+        prepend_path_env("LD_LIBRARY_PATH", lib_dir);
+    }
+    #[cfg(unix)]
+    isolate_bundled_gst_registry();
+
     if let Some(scanner) = find_plugin_scanner(&bin_dir, &root, &plugin_dir) {
         set_path_env("GST_PLUGIN_SCANNER", &scanner);
         set_path_env("GST_PLUGIN_SCANNER_1_0", &scanner);
@@ -45,6 +56,30 @@ pub(crate) fn configure_bundled_gstreamer() {
         plugins = %plugin_dir.display(),
         "using bundled GStreamer next to executable"
     );
+}
+
+/// Keep the bundled plugin cache away from the host GStreamer registry.
+#[cfg(unix)]
+fn isolate_bundled_gst_registry() {
+    if std::env::var_os("GST_REGISTRY").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        });
+    let Some(cache_root) = cache_root else {
+        return;
+    };
+    let dir = cache_root.join("citadel-cctv");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    set_path_env("GST_REGISTRY", &dir.join("gstreamer-registry.bin"));
 }
 
 fn discover_bundled_gstreamer(exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {

@@ -222,10 +222,18 @@ fi
 
 cat > "$APPDIR/apprun-hooks/linuxdeploy-plugin-gstreamer.sh" <<'EOF'
 #! /bin/bash
+# Plugin RUNPATH is the plugin directory, not usr/lib. Without this, dlopen
+# binds host GStreamer libraries and bundled plugins fail to load.
+export LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GST_REGISTRY_REUSE_PLUGIN_SCANNER="no"
 export GST_PLUGIN_SYSTEM_PATH_1_0="${APPDIR}/usr/lib/gstreamer-1.0"
 export GST_PLUGIN_PATH_1_0="${APPDIR}/usr/lib/gstreamer-1.0"
 export GST_PLUGIN_SCANNER_1_0="${APPDIR}/usr/bin/gst-plugin-scanner"
+if [ -z "${GST_REGISTRY:-}" ]; then
+  cache_home="${XDG_CACHE_HOME:-${HOME}/.cache}"
+  mkdir -p "${cache_home}/citadel-cctv"
+  export GST_REGISTRY="${cache_home}/citadel-cctv/gstreamer-registry.bin"
+fi
 if [ -x "${APPDIR}/usr/bin/gst-ptp-helper" ]; then
   export GST_PTP_HELPER_1_0="${APPDIR}/usr/bin/gst-ptp-helper"
 fi
