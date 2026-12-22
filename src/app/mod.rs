@@ -286,10 +286,14 @@ pub struct ViewerApp {
     debug_rows: Vec<StreamDebugRow>,
     last_debug_sample: Instant,
     last_debug_log: Instant,
+    last_codec_log: Instant,
+    warned_sw_h265: bool,
     ui_perf: UiPerf,
     /// Append-only hitch diagnostics next to cameras.toml (every ~2s).
     stutter_log_path: PathBuf,
     stutter_log_file: bool,
+    /// Write `citadel.log` next to cameras.toml. Off by default.
+    file_log: bool,
     decode_1: i32,
     decode_1_hd: i32,
     decode_2: i32,
@@ -301,9 +305,17 @@ pub struct ViewerApp {
     decode_5x5: i32,
     decode_6x5: i32,
     decode_6x6: i32,
+    /// Monitor long edge in pixels, once the viewport reports it.
+    screen_decode_px: i32,
+    /// True after 1×1 / fullscreen widths were seeded from the monitor.
+    decode_widths_from_screen: bool,
     /// Typed decode-width drafts. Live `decode_*` values change only on Apply / Enter.
     decode_width_drafts: settings::DecodeWidthDrafts,
     decode_backend: crate::gst_link::DecodeBackend,
+    /// Cheaper decode / UI for weak PCs. Saved in `ui.toml`.
+    low_perf: bool,
+    /// Grid FPS cap while low performance mode is on.
+    low_perf_fps: i32,
     /// Keep off-screen grid cameras decoding during camera fullscreen.
     background_streams: bool,
     /// Second monitor window (same process, shared selection / PTZ).
@@ -398,6 +410,14 @@ impl ViewerApp {
 
         let ui_prefs_path = settings::UiPrefs::path_next_to(&config_path);
         let ui_prefs = settings::UiPrefs::load(&ui_prefs_path);
+        if ui_prefs.file_log && !log_buffer.file_logging() {
+            log_buffer.attach_file(
+                config_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("citadel.log"),
+            );
+        }
         if let Some(name) = ui_prefs
             .last_view
             .as_deref()
@@ -455,6 +475,19 @@ impl ViewerApp {
         let config_mtime = std::fs::metadata(&config_path)
             .and_then(|m| m.modified())
             .ok();
+        if ui_prefs.low_perf {
+            info!("low performance mode enabled");
+        }
+        info!(
+            decode = ui_prefs.decode_backend.as_str(),
+            decode_1 = ui_prefs.decode_1,
+            decode_1_hd = ui_prefs.decode_1_hd,
+            from_screen = ui_prefs.decode_widths_from_screen,
+            low_perf = ui_prefs.low_perf,
+            background_streams = ui_prefs.background_streams,
+            "ui prefs loaded"
+        );
+
         let mut app = Self {
             config_warning,
             config_path: config_path.clone(),
@@ -522,9 +555,12 @@ impl ViewerApp {
             debug_rows: Vec::new(),
             last_debug_sample: Instant::now() - std::time::Duration::from_secs(2),
             last_debug_log: Instant::now(),
+            last_codec_log: Instant::now() - std::time::Duration::from_secs(10),
+            warned_sw_h265: false,
             ui_perf: UiPerf::new(),
             stutter_log_path,
             stutter_log_file: ui_prefs.stutter_log_file,
+            file_log: ui_prefs.file_log,
             decode_1: settings::clamp_decode_width(ui_prefs.decode_1),
             decode_1_hd: settings::clamp_decode_width(ui_prefs.decode_1_hd),
             decode_2: settings::clamp_decode_width(ui_prefs.decode_2),
@@ -536,6 +572,8 @@ impl ViewerApp {
             decode_5x5: settings::clamp_decode_width(ui_prefs.decode_5x5),
             decode_6x5: settings::clamp_decode_width(ui_prefs.decode_6x5),
             decode_6x6: settings::clamp_decode_width(ui_prefs.decode_6x6),
+            screen_decode_px: 0,
+            decode_widths_from_screen: ui_prefs.decode_widths_from_screen,
             decode_width_drafts: settings::DecodeWidthDrafts::from_values(
                 settings::clamp_decode_width(ui_prefs.decode_1),
                 settings::clamp_decode_width(ui_prefs.decode_1_hd),
@@ -550,6 +588,8 @@ impl ViewerApp {
                 settings::clamp_decode_width(ui_prefs.decode_6x6),
             ),
             decode_backend: ui_prefs.decode_backend,
+            low_perf: ui_prefs.low_perf,
+            low_perf_fps: settings::clamp_low_perf_fps(ui_prefs.low_perf_fps),
             background_streams: ui_prefs.background_streams,
             aux_open: false,
             aux_view,
@@ -599,6 +639,9 @@ impl ViewerApp {
             update_check_inflight: Arc::new(AtomicBool::new(false)),
             update_check_status: UpdateCheckStatus::Idle,
         };
+        if !settings::nvdec_backend(app.decode_backend) {
+            app.apply_decode_backend_widths();
+        }
         app.save_ui_prefs();
         app.ensure_library_groups(true);
         if app.nvr_retry {
@@ -632,6 +675,28 @@ impl ViewerApp {
         self.stutter_log_path = parent.join("stutter-stats.log");
         self.ui_prefs_path = settings::UiPrefs::path_next_to(&self.config_path);
         self.views.path = parent.join("views.toml");
+        if self.file_log {
+            self.log_buffer.attach_file(parent.join("citadel.log"));
+        }
+    }
+
+    fn citadel_log_path(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("citadel.log")
+    }
+
+    fn set_file_log(&mut self, enabled: bool) {
+        self.file_log = enabled;
+        if enabled {
+            let path = self.citadel_log_path();
+            self.log_buffer.attach_file(&path);
+            info!(log = %path.display(), "file logging enabled");
+        } else {
+            info!("file logging disabled");
+            self.log_buffer.detach_file();
+        }
     }
 
     fn apply_loaded_config(
@@ -1170,27 +1235,88 @@ impl ViewerApp {
         })
     }
 
+    /// NVDEC may seed 1×1 / fullscreen from the monitor. Software stays on v0.3.14 widths.
+    fn seed_single_view_decode_widths(&mut self, ctx: &egui::Context) {
+        let Some(screen_px) = monitor_long_edge_px(ctx) else {
+            ctx.request_repaint();
+            return;
+        };
+        let first = self.screen_decode_px == 0;
+        self.screen_decode_px = screen_px;
+        if first {
+            info!(screen_px, "monitor long edge");
+        }
+        if settings::nvdec_backend(self.decode_backend) {
+            if self.decode_widths_from_screen {
+                return;
+            }
+            let (decode_1, decode_1_hd) =
+                settings::seed_single_view_widths(self.decode_1, self.decode_1_hd, screen_px);
+            self.decode_1 = decode_1;
+            self.decode_1_hd = decode_1_hd;
+            self.decode_widths_from_screen = true;
+            self.sync_decode_width_drafts();
+            self.save_ui_prefs();
+            info!(
+                decode_1,
+                decode_1_hd,
+                screen_px,
+                "NVDEC 1×1 / fullscreen widths seeded from monitor"
+            );
+            return;
+        }
+        if self.decode_widths_from_screen
+            || self.decode_1 > settings::software_decode_width_cap()
+            || self.decode_1_hd > settings::software_decode_width_cap()
+        {
+            self.apply_decode_backend_widths();
+            self.save_ui_prefs();
+        }
+    }
+
+    fn keep_background_streams(&self) -> bool {
+        self.background_streams && !self.low_perf
+    }
+
     /// Decode width / fps tier for a stream (fullscreen overrides grid tier).
     fn stream_tier_for(&self, layout: Layout, fullscreen: bool) -> (i32, i32, StreamType) {
-        if fullscreen {
+        let (mut max_width, mut max_fps, stream) = if fullscreen {
             // Camera fullscreen always takes the main/HD stream on a second
             // pipeline. Grid tiers stay independent of this.
-            return (self.decode_1_hd, 30, StreamType::Main);
+            (self.decode_1_hd, 30, StreamType::Main)
+        } else {
+            let hd = self.hd && matches!(layout, Layout::One | Layout::Two | Layout::Grid2);
+            match layout {
+                Layout::One if hd => (self.decode_1_hd, 30, StreamType::Main),
+                Layout::One => (self.decode_1, 15, StreamType::Sub),
+                Layout::Two if hd => (self.decode_2_hd, 20, StreamType::Main),
+                Layout::Two => (self.decode_2, 15, StreamType::Sub),
+                Layout::Grid2 if hd => (self.decode_2x2_hd, 15, StreamType::Main),
+                Layout::Grid2 => (self.decode_2x2, 15, StreamType::Sub),
+                Layout::Grid3 => (self.decode_3x3, 15, StreamType::Sub),
+                Layout::Grid4 => (self.decode_4x4, 15, StreamType::Sub),
+                Layout::Grid5 => (self.decode_5x5, 15, StreamType::Sub),
+                Layout::Grid6x5 => (self.decode_6x5, 15, StreamType::Sub),
+                Layout::Grid6 => (self.decode_6x6, 15, StreamType::Sub),
+            }
+        };
+        let cap = settings::decode_width_cap_for(self.decode_backend);
+        max_width = settings::clamp_decode_width(max_width).min(cap);
+        if self.low_perf {
+            let hd_or_fs = fullscreen
+                || (self.hd && matches!(layout, Layout::One | Layout::Two | Layout::Grid2));
+            let dense = matches!(
+                layout,
+                Layout::Grid3 | Layout::Grid4 | Layout::Grid5 | Layout::Grid6x5 | Layout::Grid6
+            );
+            max_width = max_width.min(settings::low_perf_width_cap(
+                matches!(layout, Layout::One) || fullscreen,
+                hd_or_fs,
+                dense,
+            ));
+            max_fps = max_fps.min(settings::low_perf_fps_cap(hd_or_fs, self.low_perf_fps));
         }
-        let hd = self.hd && matches!(layout, Layout::One | Layout::Two | Layout::Grid2);
-        match layout {
-            Layout::One if hd => (self.decode_1_hd, 30, StreamType::Main),
-            Layout::One => (self.decode_1, 15, StreamType::Sub),
-            Layout::Two if hd => (self.decode_2_hd, 20, StreamType::Main),
-            Layout::Two => (self.decode_2, 15, StreamType::Sub),
-            Layout::Grid2 if hd => (self.decode_2x2_hd, 15, StreamType::Main),
-            Layout::Grid2 => (self.decode_2x2, 15, StreamType::Sub),
-            Layout::Grid3 => (self.decode_3x3, 15, StreamType::Sub),
-            Layout::Grid4 => (self.decode_4x4, 15, StreamType::Sub),
-            Layout::Grid5 => (self.decode_5x5, 15, StreamType::Sub),
-            Layout::Grid6x5 => (self.decode_6x5, 15, StreamType::Sub),
-            Layout::Grid6 => (self.decode_6x6, 15, StreamType::Sub),
-        }
+        (max_width, max_fps, stream)
     }
 
     fn merge_stream_request(
@@ -1221,7 +1347,8 @@ impl ViewerApp {
         let view = self.views.view(view_idx);
         let layout = view.layout;
         // Off-screen cameras stop only when the user turns background streams off.
-        let solo = !self.background_streams
+        // Low performance mode always stops hidden streams.
+        let solo = !self.keep_background_streams()
             && (fullscreen_slot.is_some() || matches!(layout, Layout::One));
         let fullscreen_id =
             fullscreen_slot.and_then(|slot| view.slots.get(slot).and_then(|s| s.clone()));
@@ -1230,25 +1357,30 @@ impl ViewerApp {
         } else {
             self.view_camera_ids_at(view_idx)
         };
+        let decode = crate::gst_link::DecodeBackend::resolve(self.decode_backend);
         for id in ids {
             let Some(cam) = self.camera_by_id(&id) else {
                 continue;
             };
-            // Keep the grid/substream pipeline alive. Fullscreen HD is a second
-            // stream so leaving fullscreen does not reconnect the substream.
-            let (max_width, max_fps, stream) = self.stream_tier_for(layout, false);
-            Self::merge_stream_request(
-                into,
-                crate::stream::StreamRequest {
-                    id: cam.id.clone(),
-                    url: rewrite_stream_digit(&cam.url, stream),
-                    protocols: cam.protocols.clone(),
-                    max_width,
-                    max_fps,
-                    decode: crate::gst_link::DecodeBackend::resolve(self.decode_backend),
-                },
-            );
-            if fullscreen_id.as_deref() == Some(cam.id.as_str()) {
+            let is_fullscreen = fullscreen_id.as_deref() == Some(cam.id.as_str());
+            // Low performance fullscreen keeps only the HD pipeline.
+            // Otherwise the grid/substream stays up so leaving fullscreen is instant.
+            if !(self.low_perf && is_fullscreen) {
+                let (max_width, max_fps, stream) = self.stream_tier_for(layout, false);
+                Self::merge_stream_request(
+                    into,
+                    crate::stream::StreamRequest {
+                        id: cam.id.clone(),
+                        url: rewrite_stream_digit(&cam.url, stream),
+                        protocols: cam.protocols.clone(),
+                        max_width,
+                        max_fps,
+                        decode,
+                        low_perf: self.low_perf,
+                    },
+                );
+            }
+            if is_fullscreen {
                 let (max_width, max_fps, stream) = self.stream_tier_for(layout, true);
                 let (base_url, protocols) = if let Some(direct) = cam.direct_url.as_ref() {
                     (direct.clone(), None)
@@ -1263,7 +1395,8 @@ impl ViewerApp {
                         protocols,
                         max_width,
                         max_fps,
-                        decode: crate::gst_link::DecodeBackend::resolve(self.decode_backend),
+                        decode,
+                        low_perf: self.low_perf,
                     },
                 );
             }
@@ -1300,12 +1433,16 @@ impl ViewerApp {
         let keep: Vec<String> = desired.iter().map(|d| d.id.clone()).collect();
         // Drop GPU textures before pipelines stop so CUDA unregister still has a
         // live GstCudaContext. Fullscreen exit removes `{camera}#fullscreen`.
-        let drop_ids: Vec<String> = self
+        // Decoder / tier changes restart the same ids, so drop those textures too.
+        let mut drop_ids: Vec<String> = self
             .textures
             .keys()
             .filter(|id| !keep.contains(id))
             .cloned()
             .collect();
+        drop_ids.extend(self.streams.ids_needing_restart(&desired));
+        drop_ids.sort();
+        drop_ids.dedup();
         for id in drop_ids {
             self.drop_texture(&id);
         }
@@ -2209,6 +2346,7 @@ impl eframe::App for ViewerApp {
             }
         }
         self.ui_perf.tick_frame();
+        self.seed_single_view_decode_widths(ctx);
         self.ensure_maximized_on_launch(ctx);
         self.poll_config_reload();
         self.poll_anpr_alerts(ctx);
@@ -2338,11 +2476,27 @@ impl eframe::App for ViewerApp {
         if active && !self.paused {
             // Present at ~60 Hz even when streams are capped at 15 fps. A 30 Hz
             // poll can alias with camera timestamps and make frame spacing uneven.
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            // Low performance mode paints at ~30 Hz to save CPU.
+            let ms = if self.low_perf { 33 } else { 16 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
+}
+
+fn monitor_long_edge_px(ctx: &egui::Context) -> Option<i32> {
+    ctx.input(|i| {
+        let size = i.viewport().monitor_size?;
+        let ppp = i
+            .viewport()
+            .native_pixels_per_point
+            .unwrap_or_else(|| ctx.pixels_per_point());
+        let width = (size.x * ppp).round() as i32;
+        let height = (size.y * ppp).round() as i32;
+        let edge = settings::screen_decode_width(width, height);
+        (edge >= 160).then_some(edge)
+    })
 }
 
 pub(super) fn fullscreen_stream_id(camera_id: &str) -> String {

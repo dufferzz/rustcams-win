@@ -120,8 +120,9 @@ Built in `ViewerApp::desired_streams()` (`app/mod.rs`):
 
 | Context | max_width | max_fps | Stream |
 |---------|-----------|---------|--------|
-| Camera fullscreen | 1280 | 30 | Main (second pipeline) |
-| 1×1 HD / Sub | 1280@30 / 640@15 | Main / Sub |
+| Camera fullscreen | 1280 (NVDEC: screen long edge) | 30 | Main (second pipeline) |
+| 1×1 HD | 1280 (NVDEC: screen long edge) | 30 | Main |
+| 1×1 | 640 (NVDEC: screen long edge) | 15 | Sub |
 | Two HD / Sub | 960@20 / 640@15 | Main / Sub |
 | 2×2 HD / Sub | 640@15 | Main / Sub |
 | 3×3 | 480 @ 15 | **Sub only** |
@@ -130,7 +131,7 @@ Built in `ViewerApp::desired_streams()` (`app/mod.rs`):
 | 6×5 | 288 @ 15 | **Sub only** |
 | 6×6 | 288 @ 15 | **Sub only** |
 
-These are the **defaults**. Settings → **Grid decode width** (saved in `ui.toml`) overrides `max_width` per layout. Type a value, then press Enter or **Apply decode widths**.
+These are the **defaults**. Software and Auto hardware keep the v0.3.14 1×1 / fullscreen widths (640 / 1280) and a 1920 cap. NVDEC seeds 1×1 and camera fullscreen from the monitor’s long edge and allows up to 7680. Settings → **Grid decode width** (saved in `ui.toml`) overrides `max_width` per layout. Type a value, then press Enter or **Apply decode widths**. Settings → **Low performance** caps widths and fps (grid FPS cap is customisable, default 10), uses nearest-neighbour scale, limits decoder threads, stops hidden streams, and paints at ~30 Hz.
 
 Fullscreen HD prefers `direct_url` with protocols cleared (UDP default unless `protocols` is set). The grid/substream keeps the NVR/grid URL and configured protocols.
 
@@ -183,8 +184,9 @@ Built in `start_pipeline` (`stream.rs`). One pipeline per active camera.
 - **Scale method:** `nearest-neighbour` if `max_width ≤ 400`, else `bilinear`.
 - **Clock sync on appsink:** always `sync=false`. Clock sync held frames then dropped late ones in bursts (~GOP hitch).
 - **appsink:** `max-buffers=1`, `drop=true`, `max-lateness=-1`, `qos=false`.
+- **H.264 hardware decoder (`nvh264dec` / `d3d11h264dec`):** `compliance=flexible`, and `max-display-delay=0` when the property exists. Hikvision Main-profile SPS often leaves `bitstream_restriction` unset, so the default AUTO mode infers a DPB-sized reorder window and holds ~5–8 pictures (about 300–500 ms at 15 fps) before output. Flexible uses very-low-latency DPB bumping so frames leave as soon as they are decoded. Software `avdec_h264` does not use this DPB path.
 - **Keyframe gate:** after connect/reconnect, delta/corrupt buffers are dropped until the first keyframe (queue probe + appsink). Upstream `ForceKeyUnit` is sent to request an IDR ASAP.
-- **Audio:** non-video RTP pads are ignored (`gst_link::is_audio_caps`).
+- **Audio:** RTSP audio pads (`application/x-rtp, media=audio`) are not decoded for video. They are linked to `fakesink` so `rtspsrc` does not stall (`gst_link::is_rtp_or_raw_audio_caps`).
 
 ### Decoder selection (`gst_link.rs` / Settings / env)
 
@@ -295,7 +297,7 @@ start_pipeline fails
 
 **Transport flip:** only if protocols are **not** pinned to a single mode **and** `failures >= 2`. Multi-protocol config like `udp+tcp` is set directly on `rtspsrc`; reconnect still starts on UDP then can flip.
 
-**Config change** (url / protocols / max_width / max_fps): stop, reset failures, restart immediately.
+**Config change** (url / protocols / max_width / max_fps / decoder / low performance): drop GPU textures, wait for the old pipeline to reach Null, reset failures, restart immediately. A pipeline that stays Playing with no frames for 8 s is treated as stalled and reconnected.
 
 **Pause:** optional `stop_all` + clear textures when unfocused/minimized; restart on focus.
 
@@ -357,7 +359,7 @@ ViewerApp (UI thread)
 - Layout buttons
 - Camera fullscreen
 - Fit: contain / cover / fill
-- Decoder, background streams, grid decode width (`ui.toml`)
+- Decoder, low performance, background streams, grid decode width (`ui.toml`)
 
 ### Environment
 
@@ -366,6 +368,7 @@ ViewerApp (UI thread)
 | `RUSTCAMS_DECODE` | `nvdec` / `hw` / `sw` override Settings → Decoder |
 | Settings → Background streams | Keep grid pipelines alive in camera fullscreen (default on; saved in `ui.toml`) |
 | `RUSTCAMS_DEBUG` | Perf overlay on at start; periodic `perf *` logs |
+| Settings → Diagnostics → **Write citadel.log** | Optional. Writes `citadel.log` next to `cameras.toml` (rotated at 2 MiB). Off by default. Startup, host CPU/RAM, decoder, codec (H.264/H.265), native decode size, time-to-first-frame, codec mix, stream start/fail, reconnects. |
 | `RUST_LOG`, `GST_DEBUG` | Module / GStreamer traces. `GST_DEBUG` can include RTSP userinfo — do not enable on a kiosk. |
 | Bundled GStreamer | Exe-relative tree on Windows packages |
 

@@ -52,6 +52,8 @@ pub struct StreamRequest {
     /// Cap appsink delivery rate for multipane CPU (videorate).
     pub max_fps: i32,
     pub decode: DecodeBackend,
+    /// Cheaper scale / thread / fps caps for weak PCs.
+    pub low_perf: bool,
 }
 
 /// Live counters written on the appsink thread; cheap atomics for optimising.
@@ -71,7 +73,10 @@ struct SlotCounters {
     emit_gap_max_ms: AtomicU64,
     width: AtomicU32,
     height: AtomicU32,
+    native_width: Arc<AtomicU32>,
+    native_height: Arc<AtomicU32>,
     decoder: Arc<Mutex<String>>,
+    codec: Arc<Mutex<String>>,
 }
 
 impl Default for SlotCounters {
@@ -89,7 +94,10 @@ impl Default for SlotCounters {
             emit_gap_max_ms: AtomicU64::new(0),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            native_width: Arc::new(AtomicU32::new(0)),
+            native_height: Arc::new(AtomicU32::new(0)),
             decoder: Arc::new(Mutex::new(String::new())),
+            codec: Arc::new(Mutex::new(String::new())),
         }
     }
 }
@@ -115,6 +123,9 @@ pub struct StreamDebugRow {
     /// Worst emit-to-emit gap in the last sample window (ms).
     pub emit_gap_max_ms: u64,
     pub decoder: String,
+    pub codec: String,
+    pub native_width: u32,
+    pub native_height: u32,
     pub failures: u32,
     pub error: Option<String>,
     pub url_hint: String,
@@ -173,6 +184,7 @@ struct SlotState {
     max_width: i32,
     max_fps: i32,
     decode: DecodeBackend,
+    low_perf: bool,
     transport: TransportMode,
     frame: Arc<Mutex<Option<Arc<VideoFrame>>>>,
     latest_seq: Arc<AtomicU64>,
@@ -186,6 +198,8 @@ struct SlotState {
     pipeline: Option<gst::Pipeline>,
     reconnect_at: Option<Instant>,
     failures: u32,
+    /// When the current pipeline was set to Playing.
+    started_at: Instant,
 }
 
 pub struct StreamManager {
@@ -207,6 +221,23 @@ impl StreamManager {
             slots: HashMap::new(),
             seq: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Camera ids whose live pipeline will stop and start again for `desired`.
+    pub fn ids_needing_restart(&self, desired: &[StreamRequest]) -> Vec<String> {
+        desired
+            .iter()
+            .filter_map(|req| {
+                let slot = self.slots.get(&req.id)?;
+                let changed = slot.url != req.url
+                    || slot.protocols_override != req.protocols
+                    || slot.max_width != req.max_width
+                    || slot.max_fps != req.max_fps
+                    || slot.decode != req.decode
+                    || slot.low_perf != req.low_perf;
+                changed.then(|| req.id.clone())
+            })
+            .collect()
     }
 
     pub fn sync_active(&mut self, desired: &[StreamRequest]) {
@@ -235,13 +266,15 @@ impl StreamManager {
                 let proto_changed = slot.protocols_override != req.protocols;
                 let res_changed = slot.max_width != req.max_width || slot.max_fps != req.max_fps;
                 let dec_changed = slot.decode != req.decode;
-                if url_changed || proto_changed || res_changed || dec_changed {
+                let perf_changed = slot.low_perf != req.low_perf;
+                if url_changed || proto_changed || res_changed || dec_changed || perf_changed {
                     stop_slot_inner(slot);
                     slot.url = req.url.clone();
                     slot.protocols_override = req.protocols.clone();
                     slot.max_width = req.max_width;
                     slot.max_fps = req.max_fps;
                     slot.decode = req.decode;
+                    slot.low_perf = req.low_perf;
                     slot.camera_id = req.id.clone();
                     slot.transport = initial_transport;
                     slot.failures = 0;
@@ -261,6 +294,7 @@ impl StreamManager {
                     max_width: req.max_width,
                     max_fps: req.max_fps,
                     decode: req.decode,
+                    low_perf: req.low_perf,
                     transport: initial_transport,
                     frame: Arc::new(Mutex::new(None)),
                     latest_seq: Arc::new(AtomicU64::new(0)),
@@ -272,6 +306,7 @@ impl StreamManager {
                     pipeline: None,
                     reconnect_at: None,
                     failures: 0,
+                    started_at: Instant::now(),
                 };
                 if let Err(err) = start_pipeline(&mut slot, &self.seq) {
                     *slot.error.lock() = Some(redact_secrets(&err.to_string()));
@@ -350,6 +385,31 @@ impl StreamManager {
                 if !locked && slot.failures >= 2 {
                     slot.transport = slot.transport.next();
                 }
+                schedule_reconnect(slot);
+            }
+        }
+
+        // A settings restart can leave rtspsrc Playing with no frames (unlinked
+        // pad, NVR session race, decoder stall). Reconnect those instead of
+        // sitting on Connecting forever.
+        const STALL_AFTER: Duration = Duration::from_secs(8);
+        let now_ns = mono_ns();
+        let stalled: Vec<String> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.pipeline.is_some() && slot_stalled(slot, now_ns, STALL_AFTER))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stalled {
+            if let Some(slot) = self.slots.get_mut(&id) {
+                warn!(
+                    camera = %slot.camera_id,
+                    waited_ms = slot.started_at.elapsed().as_millis() as u64,
+                    frames = slot.latest_seq.load(Ordering::Acquire),
+                    "stream stalled — restarting pipeline"
+                );
+                *slot.error.lock() = Some("stream stalled".into());
+                stop_slot_inner(slot);
                 schedule_reconnect(slot);
             }
         }
@@ -464,6 +524,9 @@ impl StreamManager {
                 drop_key_fps: d_drop_key / dt,
                 emit_gap_max_ms,
                 decoder: slot.counters.decoder.lock().clone(),
+                codec: slot.counters.codec.lock().clone(),
+                native_width: slot.counters.native_width.load(Ordering::Relaxed),
+                native_height: slot.counters.native_height.load(Ordering::Relaxed),
                 failures: slot.failures,
                 error: slot.error.lock().clone(),
                 url_hint: redact_url(&slot.url),
@@ -471,6 +534,16 @@ impl StreamManager {
         }
         rows.sort_by(|a, b| a.id.cmp(&b.id));
         rows
+    }
+
+    pub fn codec_mix(rows: &[StreamDebugRow]) -> (usize, usize, usize) {
+        let h264 = rows.iter().filter(|r| r.codec == "H264").count();
+        let h265 = rows.iter().filter(|r| r.codec == "H265").count();
+        let sw_h265 = rows
+            .iter()
+            .filter(|r| r.codec == "H265" && r.decoder.contains("avdec"))
+            .count();
+        (h264, h265, sw_h265)
     }
 
     fn stop_slot(&mut self, id: &str) {
@@ -511,9 +584,18 @@ pub fn log_stream_debug_rows(rows: &[StreamDebugRow]) {
     let drop_rate: f32 = rows.iter().map(|r| r.drop_rate_fps).sum();
     let drop_delta: f32 = rows.iter().map(|r| r.drop_delta_fps).sum();
     let gap_max = rows.iter().map(|r| r.emit_gap_max_ms).max().unwrap_or(0);
+    let h264 = rows.iter().filter(|r| r.codec == "H264").count();
+    let h265 = rows.iter().filter(|r| r.codec == "H265").count();
+    let sw_h265 = rows
+        .iter()
+        .filter(|r| r.codec == "H265" && r.decoder.contains("avdec"))
+        .count();
     info!(
         streams = n,
         running,
+        h264,
+        h265,
+        sw_h265,
         decode_fps = format!("{fps:.1}"),
         stale_fps = format!("{stale:.1}"),
         drop_rate_fps = format!("{drop_rate:.1}"),
@@ -539,6 +621,8 @@ pub fn log_stream_debug_rows(rows: &[StreamDebugRow]) {
             rgba_mib_s = format!("{:.2}", row.rgba_mbps),
             copy_us = format!("{:.0}", row.avg_copy_us),
             decoder = %row.decoder,
+            codec = %row.codec,
+            native = format!("{}x{}", row.native_width, row.native_height),
             failures = row.failures,
             err = row.error.as_deref().unwrap_or("-"),
             url = %row.url_hint,
@@ -565,15 +649,30 @@ fn short_error(text: &str) -> String {
     }
 }
 
+fn slot_stalled(slot: &SlotState, now_ns: u64, stall_after: Duration) -> bool {
+    if slot.started_at.elapsed() < stall_after {
+        return false;
+    }
+    if slot.latest_seq.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let last = slot.last_emit_ns.load(Ordering::Relaxed);
+    last != 0 && now_ns.saturating_sub(last) > stall_after.as_nanos() as u64
+}
+
 fn stop_slot_inner(slot: &mut SlotState) {
     if let Some(pipeline) = slot.pipeline.take() {
         let _ = pipeline.set_state(gst::State::Null);
+        let _ = pipeline.state(gst::ClockTime::from_seconds(2));
         debug!(camera = %slot.camera_id, "pipeline stopped");
     }
     *slot.frame.lock() = None;
     slot.latest_seq.store(0, Ordering::Release);
     slot.seen_keyframe.store(false, Ordering::Release);
     slot.last_emit_ns.store(0, Ordering::Release);
+    slot.counters.native_width.store(0, Ordering::Release);
+    slot.counters.native_height.store(0, Ordering::Release);
+    slot.counters.codec.lock().clear();
 }
 
 fn schedule_reconnect(slot: &mut SlotState) {
@@ -585,6 +684,14 @@ fn schedule_reconnect(slot: &mut SlotState) {
         _ => 20,
     };
     slot.reconnect_at = Some(Instant::now() + Duration::from_secs(secs));
+    warn!(
+        camera = %slot.camera_id,
+        failures = slot.failures,
+        retry_s = secs,
+        transport = slot.transport.as_gst(),
+        error = slot.error.lock().as_deref().unwrap_or("-"),
+        "scheduling reconnect"
+    );
 }
 
 fn try_explicit_link(
@@ -598,7 +705,19 @@ fn try_explicit_link(
     link_once: &Arc<AtomicBool>,
     decode: DecodeBackend,
     keep_cuda: bool,
+    low_perf: bool,
+    codec_out: &Arc<Mutex<String>>,
+    native_width: &Arc<AtomicU32>,
+    native_height: &Arc<AtomicU32>,
 ) {
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    if crate::gst_link::is_rtp_or_raw_audio_caps(&caps) {
+        debug!(camera = %camera_id, caps = %caps, "skipping RTSP audio pad");
+        if let Some(pipeline) = pipeline_weak.upgrade() {
+            let _ = sink_unused_pad(&pipeline, pad, camera_id);
+        }
+        return;
+    }
     if link_once.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -620,6 +739,10 @@ fn try_explicit_link(
         decode,
         camera_id,
         keep_cuda,
+        low_perf,
+        codec_out,
+        native_width,
+        native_height,
     ) {
         warn!(
             camera = %camera_id,
@@ -637,6 +760,9 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
     slot.latest_seq.store(0, Ordering::Release);
     slot.last_emit_ns.store(0, Ordering::Release);
     *slot.frame.lock() = None;
+    slot.counters.native_width.store(0, Ordering::Release);
+    slot.counters.native_height.store(0, Ordering::Release);
+    slot.counters.codec.lock().clear();
 
     let pipeline = gst::Pipeline::new();
 
@@ -654,7 +780,7 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
     // do not drop-on-latency (that was clipping around keyframes → gap_ms 300–900).
     let rtsp_latency_ms: u32 = if max_width > 640 { 500 } else { 450 };
     // GstVideoScaleMethod nick is "nearest-neighbour", not "nearest".
-    let scale_method = if max_width <= 400 {
+    let scale_method = if slot.low_perf || max_width <= 400 {
         "nearest-neighbour"
     } else {
         "bilinear"
@@ -681,6 +807,7 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
         max_width,
         max_fps,
         decode = slot.decode.as_str(),
+        low_perf = slot.low_perf,
         sync = clock_sync,
         "starting pipeline"
     );
@@ -728,9 +855,10 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
         pipeline.add_many([&src, &queue, &sink])?;
         queue.link(&sink).context("link queue → appsink")?;
     } else {
+        let convert_threads = if slot.low_perf { "1" } else { "0" };
         let convert = gst::ElementFactory::make("videoconvert")
             .name("convert")
-            .property_from_str("n-threads", "0")
+            .property_from_str("n-threads", convert_threads)
             .property("qos", false)
             .build()
             .context("create videoconvert")?;
@@ -793,13 +921,23 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
     let max_width_link = max_width;
     let max_height_link = max_height;
     let decoder_name_out = Arc::clone(&slot.counters.decoder);
+    let codec_out = Arc::clone(&slot.counters.codec);
+    let native_width_link = Arc::clone(&slot.counters.native_width);
+    let native_height_link = Arc::clone(&slot.counters.native_height);
     let cam_for_link = slot.camera_id.clone();
     let link_once = Arc::new(AtomicBool::new(false));
     let decode_link = slot.decode;
     let keep_cuda_link = keep_cuda;
+    let low_perf_link = slot.low_perf;
+    let max_fps_emit = max_fps;
+    let fps_cap = slot.low_perf;
     src.connect_pad_added(move |_src, pad| {
         if let Some(caps) = pad.current_caps() {
-            if crate::gst_link::is_audio_caps(&caps) {
+            if crate::gst_link::is_rtp_or_raw_audio_caps(&caps) {
+                debug!(camera = %cam_for_link, "skipping RTSP audio pad");
+                if let Some(pipeline) = pipeline_weak.upgrade() {
+                    let _ = sink_unused_pad(&pipeline, pad, &cam_for_link);
+                }
                 return;
             }
         }
@@ -809,6 +947,9 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
             let pipeline_weak = pipeline_weak.clone();
             let queue_weak = queue_weak.clone();
             let decoder_name_out = Arc::clone(&decoder_name_out);
+            let codec_out = Arc::clone(&codec_out);
+            let native_width_link = Arc::clone(&native_width_link);
+            let native_height_link = Arc::clone(&native_height_link);
             let cam_for_link = cam_for_link.clone();
             let link_once = Arc::clone(&link_once);
             pad.connect_notify(Some("caps"), move |pad, _| {
@@ -823,6 +964,10 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
                     &link_once,
                     decode_link,
                     keep_cuda_link,
+                    low_perf_link,
+                    &codec_out,
+                    &native_width_link,
+                    &native_height_link,
                 );
             });
             return;
@@ -838,6 +983,10 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
             &link_once,
             decode_link,
             keep_cuda_link,
+            low_perf_link,
+            &codec_out,
+            &native_width_link,
+            &native_height_link,
         );
     });
 
@@ -851,6 +1000,12 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
     let last_emit_ns = Arc::clone(&slot.last_emit_ns);
     let counters = Arc::clone(&slot.counters);
     let seq = Arc::clone(seq);
+    let first_frame_logged = Arc::new(AtomicBool::new(false));
+    let cam_for_sample = slot.camera_id.clone();
+    let started_at = Instant::now();
+    let codec_for_sample = Arc::clone(&slot.counters.codec);
+    let native_width_sample = Arc::clone(&slot.counters.native_width);
+    let native_height_sample = Arc::clone(&slot.counters.native_height);
     appsink.set_callbacks(
         AppSinkCallbacks::builder()
             .new_sample(move |appsink| {
@@ -871,6 +1026,16 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
                 } else if flags.contains(gst::BufferFlags::CORRUPTED) {
                     counters.drop_corrupt.fetch_add(1, Ordering::Relaxed);
                     return Ok(gst::FlowSuccess::Ok);
+                }
+
+                if fps_cap {
+                    let min_gap_ns = 1_000_000_000u64 / (max_fps_emit.max(1) as u64);
+                    let last = last_emit_ns.load(Ordering::Relaxed);
+                    let now_ns = mono_ns();
+                    if last != 0 && now_ns.saturating_sub(last) < min_gap_ns {
+                        counters.drop_rate.fetch_add(1, Ordering::Relaxed);
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
                 }
 
                 let caps = sample.caps().ok_or(gst::FlowError::Error)?;
@@ -944,6 +1109,19 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
                 counters.copy_ns.fetch_add(copy_ns, Ordering::Relaxed);
                 counters.width.store(width, Ordering::Relaxed);
                 counters.height.store(height, Ordering::Relaxed);
+                if !first_frame_logged.swap(true, Ordering::AcqRel) {
+                    info!(
+                        camera = %cam_for_sample,
+                        width,
+                        height,
+                        native_width = native_width_sample.load(Ordering::Relaxed),
+                        native_height = native_height_sample.load(Ordering::Relaxed),
+                        codec = %codec_for_sample.lock(),
+                        decoder = %counters.decoder.lock(),
+                        ttff_ms = started_at.elapsed().as_millis() as u64,
+                        "first frame"
+                    );
+                }
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -962,6 +1140,7 @@ fn start_pipeline(slot: &mut SlotState, seq: &Arc<AtomicU64>) -> Result<()> {
     }
 
     slot.pipeline = Some(pipeline);
+    slot.started_at = Instant::now();
     info!(
         camera = %slot.camera_id,
         max_width = slot.max_width,
@@ -978,6 +1157,29 @@ fn mono_ns() -> u64 {
     use std::sync::OnceLock;
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// rtspsrc stalls if a pad-added stream is left unlinked. Video uses the decode
+/// chain; audio and other unused pads go to fakesink.
+fn sink_unused_pad(pipeline: &gst::Pipeline, pad: &gst::Pad, camera: &str) -> Result<()> {
+    if pad.is_linked() {
+        return Ok(());
+    }
+    let sink = gst::ElementFactory::make("fakesink")
+        .name(&format!("unused_{}", pad.name()))
+        .property("sync", false)
+        .property("async", false)
+        .build()
+        .context("create unused-pad fakesink")?;
+    pipeline.add(&sink)?;
+    let sink_pad = sink
+        .static_pad("sink")
+        .ok_or_else(|| anyhow!("fakesink missing sink"))?;
+    pad.link(&sink_pad).context("link unused pad → fakesink")?;
+    sink.sync_state_with_parent()
+        .context("sync unused-pad fakesink")?;
+    debug!(camera = %camera, pad = %pad.name(), "unused RTSP pad → fakesink");
+    Ok(())
 }
 
 fn copy_rgba_plane(src: &[u8], stride: usize, row_bytes: usize, height: usize) -> Option<Vec<u8>> {

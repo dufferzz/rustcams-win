@@ -249,8 +249,22 @@ pub(crate) fn log_decoder_availability() {
                     v4l2_dec = true;
                 }
             }
-            None => debug!(element = name, "decoder not found"),
+            None => {
+                if *name == "avdec_h264" || *name == "avdec_h265" {
+                    tracing::warn!(element = name, "software decoder not found");
+                } else {
+                    debug!(element = name, "decoder not found");
+                }
+            }
         }
+    }
+    if gst::ElementFactory::find("avdec_h264").is_some() {
+        info!("software H.264 decoder present (avdec_h264)");
+    }
+    if gst::ElementFactory::find("avdec_h265").is_some() {
+        info!("software H.265 decoder present (avdec_h265)");
+    } else {
+        tracing::warn!("software H.265 decoder missing (avdec_h265) — H.265 cameras will fail on software decode");
     }
     if d3d11_dec {
         info!("D3D11/DXVA hardware decoders present (Intel/AMD/NVIDIA via Direct3D11)");

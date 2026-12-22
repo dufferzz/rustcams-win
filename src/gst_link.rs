@@ -5,6 +5,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -21,7 +22,7 @@ pub(crate) fn is_rtp_or_raw_audio_caps(caps: &gst::Caps) -> bool {
     let Some(s) = caps.structure(0) else {
         return false;
     };
-    if s.name().starts_with("audio/") {
+    if is_audio_caps(caps) {
         return true;
     }
     if s.name() != "application/x-rtp" {
@@ -123,6 +124,10 @@ pub(crate) fn link_explicit_video(
     backend: DecodeBackend,
     camera: &str,
     keep_cuda: bool,
+    low_perf: bool,
+    codec_out: &Arc<Mutex<String>>,
+    native_width: &Arc<AtomicU32>,
+    native_height: &Arc<AtomicU32>,
 ) -> Result<()> {
     let Some(queue_sink) = queue.static_pad("sink") else {
         return Err(anyhow!("queue missing sink pad"));
@@ -134,7 +139,7 @@ pub(crate) fn link_explicit_video(
     let caps = src_pad
         .current_caps()
         .unwrap_or_else(|| src_pad.query_caps(None));
-    if is_audio_caps(&caps) {
+    if is_rtp_or_raw_audio_caps(&caps) {
         debug!(camera = %camera, caps = %caps, "skipping RTSP audio pad");
         return Ok(());
     }
@@ -147,22 +152,38 @@ pub(crate) fn link_explicit_video(
     })?;
 
     let (depay, parse, decoder, used_hw) = match codec {
-        VideoCodec::H264 => build_h264_chain(backend)?,
-        VideoCodec::H265 => build_h265_chain(backend)?,
+        VideoCodec::H264 => build_h264_chain(backend, low_perf)?,
+        VideoCodec::H265 => build_h265_chain(backend, low_perf)?,
     };
 
     if let Some(factory) = decoder.factory() {
         let name = factory.name().to_string();
         *decoder_name_out.lock() = name.clone();
-        debug!(
+        *codec_out.lock() = match codec {
+            VideoCodec::H264 => "H264".into(),
+            VideoCodec::H265 => "H265".into(),
+        };
+        tracing::info!(
             camera = %camera,
             decoder = %name,
             codec = ?codec,
             hw = used_hw,
             backend = backend.as_str(),
+            low_perf,
+            keep_cuda,
+            caps = %caps,
             "explicit decode chain"
         );
+        if !used_hw && codec == VideoCodec::H265 {
+            tracing::info!(
+                camera = %camera,
+                decoder = %name,
+                "software H.265 decode — this costs more CPU than H.264"
+            );
+        }
     }
+
+    probe_decoder_native_size(&decoder, camera, native_width, native_height);
 
     pipeline.add_many([&depay, &parse, &decoder])?;
     gst::Element::link_many([&depay, &parse, &decoder]).context("link depay → decoder")?;
@@ -218,6 +239,7 @@ pub(crate) fn link_explicit_video(
 
 fn build_h264_chain(
     backend: DecodeBackend,
+    low_perf: bool,
 ) -> Result<(gst::Element, gst::Element, gst::Element, bool)> {
     let depay = gst::ElementFactory::make("rtph264depay")
         .name("depay")
@@ -227,12 +249,13 @@ fn build_h264_chain(
         .name("parse")
         .build()
         .context("create h264parse")?;
-    let (decoder, hw) = make_decoder(backend, VideoCodec::H264)?;
+    let (decoder, hw) = make_decoder(backend, VideoCodec::H264, low_perf)?;
     Ok((depay, parse, decoder, hw))
 }
 
 fn build_h265_chain(
     backend: DecodeBackend,
+    low_perf: bool,
 ) -> Result<(gst::Element, gst::Element, gst::Element, bool)> {
     let depay = gst::ElementFactory::make("rtph265depay")
         .name("depay")
@@ -242,7 +265,7 @@ fn build_h265_chain(
         .name("parse")
         .build()
         .context("create h265parse")?;
-    let (decoder, hw) = make_decoder(backend, VideoCodec::H265)?;
+    let (decoder, hw) = make_decoder(backend, VideoCodec::H265, low_perf)?;
     Ok((depay, parse, decoder, hw))
 }
 
@@ -277,7 +300,11 @@ fn sw_decoder_name(codec: VideoCodec) -> &'static str {
     }
 }
 
-fn make_decoder(backend: DecodeBackend, codec: VideoCodec) -> Result<(gst::Element, bool)> {
+fn make_decoder(
+    backend: DecodeBackend,
+    codec: VideoCodec,
+    low_perf: bool,
+) -> Result<(gst::Element, bool)> {
     let sw_name = sw_decoder_name(codec);
     for name in hw_decoder_names(backend, codec) {
         if let Ok(el) = gst::ElementFactory::make(name).name("dec").build() {
@@ -292,7 +319,62 @@ fn make_decoder(backend: DecodeBackend, codec: VideoCodec) -> Result<(gst::Eleme
         .name("dec")
         .build()
         .with_context(|| format!("create {sw_name}"))?;
+    configure_sw_decoder(&el, low_perf);
     Ok((el, false))
+}
+
+fn configure_sw_decoder(decoder: &gst::Element, low_perf: bool) {
+    if decoder.find_property("qos").is_some() {
+        decoder.set_property("qos", false);
+    }
+    if low_perf && decoder.find_property("max-threads").is_some() {
+        // avdec max-threads is gint. Cap libav workers so a dense grid cannot
+        // pin every core on a small CPU.
+        decoder.set_property("max-threads", 2i32);
+    }
+}
+
+fn probe_decoder_native_size(
+    decoder: &gst::Element,
+    camera: &str,
+    native_width: &Arc<AtomicU32>,
+    native_height: &Arc<AtomicU32>,
+) {
+    let Some(src) = decoder.static_pad("src") else {
+        return;
+    };
+    let native_width = Arc::clone(native_width);
+    let native_height = Arc::clone(native_height);
+    let camera = camera.to_string();
+    let logged = Arc::new(AtomicBool::new(false));
+    src.add_probe(gst::PadProbeType::BUFFER, move |pad, _info| {
+        if logged.load(Ordering::Acquire) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(caps) = pad.current_caps() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(s) = caps.structure(0) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let width = s.get::<i32>("width").unwrap_or(0);
+        let height = s.get::<i32>("height").unwrap_or(0);
+        if width <= 0 || height <= 0 {
+            return gst::PadProbeReturn::Ok;
+        }
+        native_width.store(width as u32, Ordering::Relaxed);
+        native_height.store(height as u32, Ordering::Relaxed);
+        if !logged.swap(true, Ordering::AcqRel) {
+            tracing::info!(
+                camera = %camera,
+                native_width = width,
+                native_height = height,
+                caps = %caps,
+                "decoder native size"
+            );
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 fn decoder_is_nv(decoder: &gst::Element) -> bool {
@@ -312,6 +394,17 @@ fn configure_hw_decoder(decoder: &gst::Element) {
     if decoder_is_nv(decoder) && decoder.find_property("num-output-surfaces").is_some() {
         // 0 = auto. The plugin default of 1 forces an extra copy of every frame.
         decoder.set_property("num-output-surfaces", 0u32);
+    }
+    if decoder.find_property("max-display-delay").is_some() {
+        // Live CCTV: do not hold decoded frames for display pipelining.
+        decoder.set_property("max-display-delay", 0i32);
+    }
+    if decoder.find_property("compliance").is_some() {
+        // Hikvision H.264 SPS often omits bitstream_restriction, so GstH264Decoder
+        // infers max_num_reorder_frames = MaxDpbFrames (about 5–8). AUTO then
+        // holds that many Main-profile pictures and emits them in 300–500 ms
+        // clumps. Flexible uses very-low-latency DPB bumping.
+        decoder.set_property_from_str("compliance", "flexible");
     }
 }
 

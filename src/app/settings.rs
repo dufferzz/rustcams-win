@@ -117,6 +117,9 @@ pub struct UiPrefs {
     /// Append `stutter-stats.log` next to cameras.toml (~2s). Off by default.
     #[serde(default)]
     pub stutter_log_file: bool,
+    /// Write `citadel.log` next to cameras.toml. Off by default.
+    #[serde(default)]
+    pub file_log: bool,
     /// Linux AppImage: query GitHub Releases on launch; confirm before download.
     #[serde(default = "default_true")]
     pub check_updates: bool,
@@ -148,9 +151,18 @@ pub struct UiPrefs {
     pub decode_6x5: i32,
     #[serde(default = "default_w6")]
     pub decode_6x6: i32,
+    /// Set after NVDEC 1×1 / fullscreen widths have been seeded from the monitor size.
+    #[serde(default)]
+    pub decode_widths_from_screen: bool,
     /// software | nvdec | hardware. `RUSTCAMS_DECODE` overrides when set.
     #[serde(default)]
     pub decode_backend: crate::gst_link::DecodeBackend,
+    /// Cheaper decode, scale, and UI for weak CPUs / iGPUs.
+    #[serde(default)]
+    pub low_perf: bool,
+    /// Grid FPS cap while low performance mode is on.
+    #[serde(default = "default_low_perf_fps")]
+    pub low_perf_fps: i32,
     /// Keep off-screen grid cameras decoding during camera fullscreen.
     /// On by default so leaving fullscreen is instant (especially with NVDEC).
     #[serde(default = "default_true")]
@@ -222,6 +234,112 @@ pub fn default_w1() -> i32 {
 pub fn default_w1_hd() -> i32 {
     1280
 }
+
+/// v0.3.14 software / Auto hardware ceiling. NVDEC may go higher.
+pub fn software_decode_width_cap() -> i32 {
+    1920
+}
+
+/// Long edge of the current monitor, used as the NVDEC 1×1 and fullscreen decode cap.
+pub fn screen_decode_width(width_px: i32, height_px: i32) -> i32 {
+    clamp_decode_width(width_px.max(height_px))
+}
+
+pub fn settings_screen_width(screen_px: i32) -> i32 {
+    if screen_px >= 160 {
+        clamp_decode_width(screen_px)
+    } else {
+        clamp_decode_width(1920)
+    }
+}
+
+/// NVDEC first-run / legacy 1×1 widths. Custom values stay as saved.
+pub fn seed_single_view_widths(decode_1: i32, decode_1_hd: i32, screen_px: i32) -> (i32, i32) {
+    let screen = clamp_decode_width(screen_px);
+    let one = if decode_1 == default_w1() {
+        screen
+    } else {
+        clamp_decode_width(decode_1)
+    };
+    // 1280 was the old HD default. 1920 was the old clamp ceiling.
+    let hd = if matches!(decode_1_hd, 1280 | 1920) {
+        screen
+    } else {
+        clamp_decode_width(decode_1_hd)
+    };
+    (one, hd)
+}
+
+/// Put 1×1 / fullscreen software widths back to the v0.3.14 defaults.
+pub fn restore_software_single_view_widths(
+    decode_1: i32,
+    decode_1_hd: i32,
+    from_screen: bool,
+    screen_px: i32,
+) -> (i32, i32) {
+    let screen = if screen_px >= 160 {
+        clamp_decode_width(screen_px)
+    } else {
+        0
+    };
+    let seeded = from_screen
+        || decode_1 == screen
+        || decode_1_hd == screen
+        || decode_1 > software_decode_width_cap()
+        || decode_1_hd > software_decode_width_cap();
+    if seeded {
+        (default_w1(), default_w1_hd())
+    } else {
+        (
+            clamp_decode_width(decode_1).min(software_decode_width_cap()),
+            clamp_decode_width(decode_1_hd).min(software_decode_width_cap()),
+        )
+    }
+}
+
+pub fn nvdec_backend(backend: crate::gst_link::DecodeBackend) -> bool {
+    crate::gst_link::DecodeBackend::resolve(backend) == crate::gst_link::DecodeBackend::Nvdec
+}
+
+/// Decode-width ceiling for the active backend.
+pub fn decode_width_cap_for(backend: crate::gst_link::DecodeBackend) -> i32 {
+    if nvdec_backend(backend) {
+        7680
+    } else {
+        software_decode_width_cap()
+    }
+}
+
+/// Low-performance long-edge cap for a layout tier.
+pub fn low_perf_width_cap(layout_one: bool, hd_or_fullscreen: bool, dense: bool) -> i32 {
+    if hd_or_fullscreen {
+        960
+    } else if layout_one {
+        480
+    } else if dense {
+        256
+    } else {
+        400
+    }
+}
+
+pub fn default_low_perf_fps() -> i32 {
+    10
+}
+
+pub fn clamp_low_perf_fps(fps: i32) -> i32 {
+    fps.clamp(5, 25)
+}
+
+pub fn low_perf_fps_cap(hd_or_fullscreen: bool, grid_fps: i32) -> i32 {
+    let grid = clamp_low_perf_fps(grid_fps);
+    if hd_or_fullscreen {
+        grid.max(15).min(30)
+    } else {
+        grid
+    }
+}
+
 pub fn default_w2() -> i32 {
     640
 }
@@ -252,7 +370,7 @@ pub fn default_w6() -> i32 {
 }
 
 pub fn clamp_decode_width(w: i32) -> i32 {
-    w.clamp(160, 1920)
+    w.clamp(160, 7680)
 }
 
 impl Default for UiPrefs {
@@ -269,6 +387,7 @@ impl Default for UiPrefs {
             last_aux_view: None,
             fit: None,
             stutter_log_file: false,
+            file_log: false,
             check_updates: true,
             skipped_update: None,
             library_groups: Vec::new(),
@@ -283,7 +402,10 @@ impl Default for UiPrefs {
             decode_5x5: default_w5(),
             decode_6x5: default_w6x5(),
             decode_6x6: default_w6(),
+            decode_widths_from_screen: false,
             decode_backend: crate::gst_link::DecodeBackend::Software,
+            low_perf: false,
+            low_perf_fps: default_low_perf_fps(),
             background_streams: true,
             audio_enabled: false,
             stick_deadzone: default_stick_deadzone(),
@@ -352,7 +474,7 @@ pub fn mix_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
 
 impl ViewerApp {
     pub(super) fn apply_accent_visuals(&self, ctx: &egui::Context) {
-        super::theme::apply(ctx, self.accent, self.ui_scale);
+        super::theme::apply(ctx, self.accent, self.ui_scale, !self.low_perf);
     }
 
     /// Scale a hardcoded label/icon size by the Display UI scale.
@@ -374,6 +496,7 @@ impl ViewerApp {
             last_aux_view: aux_name,
             fit: Some(self.fit.as_str().to_string()),
             stutter_log_file: self.stutter_log_file,
+            file_log: self.file_log,
             check_updates: self.check_updates,
             skipped_update: self.skipped_update.clone(),
             library_groups: self.library_groups.clone(),
@@ -388,7 +511,10 @@ impl ViewerApp {
             decode_5x5: self.decode_5x5,
             decode_6x5: self.decode_6x5,
             decode_6x6: self.decode_6x6,
+            decode_widths_from_screen: self.decode_widths_from_screen,
             decode_backend: self.decode_backend,
+            low_perf: self.low_perf,
+            low_perf_fps: clamp_low_perf_fps(self.low_perf_fps),
             background_streams: self.background_streams,
             audio_enabled: self.audio_enabled,
             stick_deadzone: clamp_deadzone(self.stick_deadzone),
@@ -732,6 +858,35 @@ impl ViewerApp {
                 {
                     save_ui = true;
                 }
+                ui.add_space(8.0);
+                let mut file_log = self.file_log;
+                if ui
+                    .checkbox(&mut file_log, "Write citadel.log")
+                    .on_hover_text(
+                        "Save app logs next to cameras.toml. Off by default. Turn this on when diagnosing a problem, then send the file.",
+                    )
+                    .changed()
+                {
+                    self.set_file_log(file_log);
+                    save_ui = true;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "App log: {}",
+                        self.citadel_log_path().display()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(if self.file_log {
+                        "On: citadel.log records startup, decoder, stream start/fail, reconnects, codec mix, and the first frame of each camera."
+                    } else {
+                        "Off: logs stay in the in-app Log console. Turn Write citadel.log on before reproducing a problem."
+                    })
+                    .small()
+                    .weak(),
+                );
                     }
                     SettingsTab::Nvr => {
                 ui.heading("NVR");
@@ -1059,6 +1214,7 @@ impl ViewerApp {
                         {
                             if self.decode_backend != mode {
                                 self.decode_backend = mode;
+                                self.apply_decode_backend_widths();
                                 save_ui = true;
                             }
                         }
@@ -1130,6 +1286,58 @@ impl ViewerApp {
                 }
                 ui.add_space(12.0);
                 ui.separator();
+                ui.heading("Low performance");
+                ui.label(
+                    egui::RichText::new(
+                        "For older PCs and weak CPUs. Caps decode size and frame rate, uses cheaper scaling, stops hidden streams, and turns off UI animation.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut self.low_perf, "Low performance mode")
+                    .on_hover_text(
+                        "Software decode stays on the v0.3.14 CPU path. NVDEC can still use the GPU. Changing this restarts live streams.",
+                    )
+                    .changed()
+                {
+                    info!(low_perf = self.low_perf, "low performance mode toggled");
+                    save_ui = true;
+                }
+                ui.label(
+                    egui::RichText::new(if self.low_perf {
+                        format!(
+                            "On: grid {} fps, smaller decode widths, nearest-neighbour scale, background streams off.",
+                            clamp_low_perf_fps(self.low_perf_fps)
+                        )
+                    } else {
+                        "Off: normal decode widths and the saved background-streams setting.".into()
+                    })
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.add_enabled_ui(self.low_perf, |ui| {
+                    let mut fps = clamp_low_perf_fps(self.low_perf_fps);
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut fps, 5..=25)
+                                .text("Grid FPS cap")
+                                .suffix(" fps"),
+                        )
+                        .on_hover_text(
+                            "Frame-rate cap for grid streams while low performance mode is on. HD and fullscreen stay at least 15 fps.",
+                        )
+                        .changed()
+                    {
+                        self.low_perf_fps = clamp_low_perf_fps(fps);
+                        info!(low_perf_fps = self.low_perf_fps, "low performance fps cap changed");
+                        save_ui = true;
+                    }
+                });
+                ui.add_space(12.0);
+                ui.separator();
                 ui.heading("Background streams");
                 ui.label(
                     egui::RichText::new(
@@ -1165,7 +1373,7 @@ impl ViewerApp {
                 ui.heading("Grid decode width");
                 ui.label(
                     egui::RichText::new(
-                        "Max pixels on the long edge after scale. Dense grids stay on substreams. Type a value, then press Enter or Apply.",
+                        "Max pixels on the long edge after scale. Software and Auto hardware keep the v0.3.14 1×1 / fullscreen defaults (640 / 1280, max 1920). NVDEC 1×1 and fullscreen start at this screen’s resolution. Dense grids stay on substreams. Type a value, then press Enter or Apply.",
                     )
                     .small()
                     .weak(),
@@ -1276,8 +1484,16 @@ impl ViewerApp {
                     self.accent = DEFAULT_ACCENT;
                     self.outline_width = default_outline_width();
                     self.ui_scale = default_ui_scale();
-                    self.decode_1 = default_w1();
-                    self.decode_1_hd = default_w1_hd();
+                    if nvdec_backend(self.decode_backend) {
+                        let screen = settings_screen_width(self.screen_decode_px);
+                        self.decode_1 = screen;
+                        self.decode_1_hd = screen;
+                        self.decode_widths_from_screen = true;
+                    } else {
+                        self.decode_1 = default_w1();
+                        self.decode_1_hd = default_w1_hd();
+                        self.decode_widths_from_screen = false;
+                    }
                     self.decode_2 = default_w2();
                     self.decode_2_hd = default_w2_hd();
                     self.decode_2x2 = default_w2x2();
@@ -1620,6 +1836,49 @@ impl ViewerApp {
         self.sync_decode_width_drafts();
         changed
     }
+
+    /// NVDEC may use the monitor long edge. Software / Auto hardware stay on v0.3.14 widths.
+    pub(super) fn apply_decode_backend_widths(&mut self) {
+        if nvdec_backend(self.decode_backend) {
+            if self.screen_decode_px >= 160 && !self.decode_widths_from_screen {
+                let (decode_1, decode_1_hd) = seed_single_view_widths(
+                    self.decode_1,
+                    self.decode_1_hd,
+                    self.screen_decode_px,
+                );
+                self.decode_1 = decode_1;
+                self.decode_1_hd = decode_1_hd;
+                self.decode_widths_from_screen = true;
+                self.sync_decode_width_drafts();
+                info!(
+                    decode_1,
+                    decode_1_hd,
+                    screen = self.screen_decode_px,
+                    "NVDEC 1×1 / fullscreen widths seeded from monitor"
+                );
+            }
+            return;
+        }
+        let (decode_1, decode_1_hd) = restore_software_single_view_widths(
+            self.decode_1,
+            self.decode_1_hd,
+            self.decode_widths_from_screen,
+            self.screen_decode_px,
+        );
+        if decode_1 != self.decode_1 || decode_1_hd != self.decode_1_hd {
+            info!(
+                from_1 = self.decode_1,
+                from_hd = self.decode_1_hd,
+                decode_1,
+                decode_1_hd,
+                "software decode widths restored to v0.3.14 defaults"
+            );
+        }
+        self.decode_1 = decode_1;
+        self.decode_1_hd = decode_1_hd;
+        self.decode_widths_from_screen = false;
+        self.sync_decode_width_drafts();
+    }
 }
 
 fn parse_decode_width(draft: &str, fallback: i32) -> i32 {
@@ -1641,5 +1900,57 @@ pub fn nvr_edit_state(cfg: &AppConfig) -> (bool, NvrConfig, String) {
             nvr.protocols.clone().unwrap_or_default(),
         ),
         None => (false, NvrConfig::default(), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_width_uses_long_edge() {
+        assert_eq!(screen_decode_width(2560, 1440), 2560);
+        assert_eq!(screen_decode_width(1080, 1920), 1920);
+    }
+
+    #[test]
+    fn seed_replaces_legacy_single_view_widths() {
+        assert_eq!(seed_single_view_widths(640, 1280, 2560), (2560, 2560));
+        assert_eq!(seed_single_view_widths(640, 1920, 2560), (2560, 2560));
+        assert_eq!(seed_single_view_widths(800, 1600, 2560), (800, 1600));
+    }
+
+    #[test]
+    fn software_restores_v0314_single_view_widths() {
+        assert_eq!(
+            restore_software_single_view_widths(2560, 2560, true, 2560),
+            (640, 1280)
+        );
+        assert_eq!(
+            restore_software_single_view_widths(800, 1600, false, 2560),
+            (800, 1600)
+        );
+        assert_eq!(
+            restore_software_single_view_widths(2560, 1280, false, 0),
+            (640, 1280)
+        );
+    }
+
+    #[test]
+    fn decode_width_allows_above_old_1920_cap() {
+        assert_eq!(clamp_decode_width(2560), 2560);
+        assert_eq!(clamp_decode_width(9000), 7680);
+        assert_eq!(software_decode_width_cap(), 1920);
+    }
+
+    #[test]
+    fn low_perf_caps_are_smaller_than_defaults() {
+        assert!(low_perf_width_cap(true, false, false) < default_w1());
+        assert!(low_perf_width_cap(true, true, false) < default_w1_hd());
+        assert_eq!(low_perf_fps_cap(false, 10), 10);
+        assert_eq!(low_perf_fps_cap(true, 10), 15);
+        assert_eq!(low_perf_fps_cap(false, 8), 8);
+        assert_eq!(clamp_low_perf_fps(2), 5);
+        assert_eq!(clamp_low_perf_fps(40), 25);
     }
 }

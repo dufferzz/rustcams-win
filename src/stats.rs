@@ -1,9 +1,11 @@
+use crate::sensors::Sensors;
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
 
 pub struct SystemStats {
     sys: System,
     networks: Networks,
+    sensors: Sensors,
     pid: Pid,
     last_refresh: Instant,
     refresh_every: Duration,
@@ -14,6 +16,11 @@ pub struct SystemStats {
     pub process_mem_mb: f64,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
+    pub cpu_temp_c: Option<f32>,
+    pub gpu_pct: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    pub vram_used_gb: Option<f64>,
+    pub vram_total_gb: Option<f64>,
 }
 
 impl SystemStats {
@@ -28,6 +35,7 @@ impl SystemStats {
         let mut s = Self {
             sys,
             networks,
+            sensors: Sensors::new(),
             pid,
             last_refresh: Instant::now() - Duration::from_secs(10),
             // Keep off the hot path — sysinfo scans can hitch the UI thread.
@@ -39,6 +47,11 @@ impl SystemStats {
             process_mem_mb: 0.0,
             net_rx_bps: 0.0,
             net_tx_bps: 0.0,
+            cpu_temp_c: None,
+            gpu_pct: None,
+            gpu_temp_c: None,
+            vram_used_gb: None,
+            vram_total_gb: None,
         };
         s.refresh_if_due(true);
         s
@@ -55,10 +68,17 @@ impl SystemStats {
         self.sys
             .refresh_processes(ProcessesToUpdate::Some(&[self.pid]), true);
         self.networks.refresh(true);
+        self.sensors.refresh();
 
         self.cpu_pct = self.sys.global_cpu_usage();
         self.mem_used_gb = self.sys.used_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
         self.mem_total_gb = self.sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+        self.cpu_temp_c = self.sensors.cpu_temp_c();
+        let gpu = self.sensors.gpu();
+        self.gpu_pct = gpu.load_pct;
+        self.gpu_temp_c = gpu.temp_c;
+        self.vram_used_gb = gpu.vram_used_gb;
+        self.vram_total_gb = gpu.vram_total_gb;
 
         if let Some(proc) = self.sys.process(self.pid) {
             self.process_cpu_pct = proc.cpu_usage();

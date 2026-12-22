@@ -15,7 +15,7 @@ const BASE_FONT_SIZE: f32 = 14.0;
 const BASE_ICON_SIZE: f32 = 16.0;
 const WIDGET_RADIUS: u8 = 7;
 
-pub fn apply(ctx: &egui::Context, accent: Color32, ui_scale: f32) {
+pub fn apply(ctx: &egui::Context, accent: Color32, ui_scale: f32, animations: bool) {
     let [r, g, b, _] = accent.to_array();
     let fill = Color32::from_rgba_unmultiplied(r, g, b, 56);
     let mut v = egui::Visuals::dark();
@@ -84,6 +84,9 @@ pub fn apply(ctx: &egui::Context, accent: Color32, ui_scale: f32) {
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
     apply_type_scale(ctx, ui_scale);
+    ctx.style_mut(|style| {
+        style.animation_time = if animations { 0.14 } else { 0.0 };
+    });
 }
 
 pub fn apply_type_scale(ctx: &egui::Context, ui_scale: f32) {
@@ -122,7 +125,6 @@ pub fn apply_type_scale(ctx: &egui::Context, ui_scale: f32) {
     style.spacing.indent = 16.0 * scale;
     style.spacing.icon_width = 16.0 * scale;
     style.spacing.combo_width = 120.0 * scale;
-    style.animation_time = 0.14;
     ctx.set_style(style);
 }
 

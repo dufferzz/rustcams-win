@@ -179,7 +179,7 @@ licenses\gstreamer\
 
 GStreamer / codecs have LGPL/GPL obligations when redistributing — keep the copied license files with the package.
 
-**Decode (default = software):** rustcams uses an **explicit** pipeline (`rtph264depay` → `h264parse` → decoder), not `decodebin`. By default it selects **libav** (`avdec_h264` / `avdec_h265`), which measured smoother than DXVA on multi-cam grids (lower emit gaps around keyframes). In **Settings → Display → Decoder**, choose **NVDEC** for NVIDIA GPUs (`nvh264dec` / `nvh265dec`; install `gst-plugin-nvcodec` on Arch/Manjaro), or **Auto hardware** for D3D11/MF/NV/V4L2. `RUSTCAMS_DECODE=nvdec` / `hw` / `sw` overrides the saved setting. NVDEC converts and scales on the GPU when CUDA `cudaconvert` / `cudascale` are available (they need NVIDIA NVRTC); otherwise it still decodes on the GPU and downloads frames for CPU scale. In NVDEC mode, CUDA–GL interop also keeps display on the GPU. Software and Auto hardware still upload CPU frames. Settings → Display reports NVRTC / GPU-scale state and links to the CUDA Toolkit installer when it is missing. **Settings → Display → Background streams** (default on) keeps the rest of the grid live in camera fullscreen so exit is instant. In **Debug** (Settings → Diagnostics, or `RUSTCAMS_DEBUG=1`), per-stream `dec=` shows the factory in use.
+**Decode (default = software):** rustcams uses an **explicit** pipeline (`rtph264depay` → `h264parse` → decoder), not `decodebin`. By default it selects **libav** (`avdec_h264` / `avdec_h265`), which measured smoother than DXVA on multi-cam grids (lower emit gaps around keyframes). In **Settings → Display → Decoder**, choose **NVDEC** for NVIDIA GPUs (`nvh264dec` / `nvh265dec`; install `gst-plugin-nvcodec` on Arch/Manjaro), or **Auto hardware** for D3D11/MF/NV/V4L2. H.264 hardware decode sets `compliance=flexible` so cameras whose SPS omit reorder limits do not hold a full DPB before output. `RUSTCAMS_DECODE=nvdec` / `hw` / `sw` overrides the saved setting. NVDEC converts and scales on the GPU when CUDA `cudaconvert` / `cudascale` are available (they need NVIDIA NVRTC); otherwise it still decodes on the GPU and downloads frames for CPU scale. In NVDEC mode, CUDA–GL interop also keeps display on the GPU. Software and Auto hardware still upload CPU frames. Settings → Display reports NVRTC / GPU-scale state and links to the CUDA Toolkit installer when it is missing. **Settings → Display → Background streams** (default on) keeps the rest of the grid live in camera fullscreen so exit is instant. In **Debug** (Settings → Diagnostics, or `RUSTCAMS_DEBUG=1`), per-stream `dec=` shows the factory in use.
 
 ## Config
 
@@ -276,6 +276,7 @@ cargo run --release
 | `RUSTCAMS_DECODE=hw` | Force auto hardware (D3D11/MF/NV, or V4L2 on Pi/Linux) |
 | `RUSTCAMS_DECODE=sw` | Explicit software decode (same as default) |
 | Settings → **Write stutter-stats.log** | Optional hitch log next to `cameras.toml` (~2s). Off by default. |
+| Settings → **Write citadel.log** | Optional app log next to `cameras.toml`. Off by default. Turn on when diagnosing a problem. |
 | `RUST_LOG=rustcams=debug` | Verbose module logs (links, stops, …) |
 | `GST_DEBUG` | GStreamer traces — **dev only**; can log RTSP userinfo. Leave unset in production. |
 
@@ -303,8 +304,8 @@ Deep dive: [docs/streaming.md](docs/streaming.md).
 | ANPR watchlist | Settings → **ANPR** — Hikvision `alertStream`, plate list, per-plate sound (`alert` / `kim`). Popup + audio only; no clips saved. |
 | Camera audio | Toolbar speaker — when on, plays PCMU/PCMA from the **selected** camera (intercoms). Off by default; saved in `ui.toml`. |
 | Second window | 🖵 toolbar — auxiliary window for another monitor; click a cell to select (one camera / PTZ target at a time) |
-| Debug | Settings → Diagnostics — perf overlay + stream decode metrics; status bar while open |
-| Log | Settings → Diagnostics — in-app log console (Windows release builds hide the OS console) |
+| Debug | Settings → Diagnostics — resizable performance monitor with per-stream health, codec, gap colors, CPU/GPU load, RAM/VRAM, and temperatures; status bar while open. Close with the window button. |
+| Log | Settings → Diagnostics — in-app log console (Windows release builds hide the OS console). Optional `citadel.log` file is also here. |
 | PTZ pan / tilt | Sidebar pad (including diagonals), or arrow keys while that camera is fullscreen |
 | PTZ zoom | Sidebar `−` / `+`, or `=` / `+` / PageUp in; `-` / PageDown out |
 | PTZ focus | Sidebar **F−** / **F+**, DualShock L1/R1, or `,` / `.` |
@@ -323,8 +324,8 @@ you **select** a camera. Speeds default to move 30 / zoom 25. Every camera
 is PTZ unless it sets `ptz = false`.
 
 **Fullscreen** keeps that camera’s grid/substream running and opens a second
-**direct main-stream** pipeline (same `url` rewritten to `…01`) at higher decode
-width (1280). Pipelines always use `appsink sync=false` with a ~450–500 ms RTSP
+**direct main-stream** pipeline (same `url` rewritten to `…01`) at decode
+width 1280 on software / Auto hardware, or the screen’s long edge on NVDEC. Pipelines always use `appsink sync=false` with a ~450–500 ms RTSP
 jitterbuffer (no `videorate`); grid panes cap size/fps by layout. Exit fullscreen
 drops the HD pipeline and shows the still-live substream.
 
@@ -334,7 +335,8 @@ drops the HD pipeline and shows the still-live substream.
 - Prefer substreams (`stream = "sub"`, `/…02`) for grid viewing.
 - Dense grids (3×3+) always use substreams and a moderate decode width (e.g. 5×5 → 352 px, 6×5 → 288 px) so OSD timestamps stay readable. Camera fullscreen opens a separate main-stream pipeline for that camera.
 - Default RTSP transport is **UDP** (LAN-friendly) unless you set `protocols` in config. On failure, reconnects alternate to **TCP** when protocols are not pinned. Some Hikvision cams return SETUP **500** with TCP interleaved — pin `protocols = "udp"` in `cameras.toml` if needed.
-- Default video decode is **software** (`avdec_*`). Use `RUSTCAMS_DECODE=hw` for DXVA (Windows) or V4L2 (Raspberry Pi); compare hitch with `stutter-stats.log` (`gap_ms`).
+- Default video decode is **software** (`avdec_*`), with the same 1×1 / fullscreen widths as v0.3.14 (640 / 1280). NVDEC can decode 1×1 and fullscreen at the monitor’s long edge. Use `RUSTCAMS_DECODE=hw` for DXVA (Windows) or V4L2 (Raspberry Pi); compare hitch with `stutter-stats.log` (`gap_ms`).
+- **Low performance** (Settings → Display) is for older PCs: smaller decode widths, a customisable grid FPS cap (default 10), cheaper scaling, hidden streams stopped, UI animation off. Settings → Diagnostics → **Write citadel.log** records startup, decoder, and H.264 vs H.265 codec mix when you need a file to send. Software H.265 (`avdec_h265`) costs more CPU than H.264.
 - Opening many streams to one camera IP can hit its concurrent-session limit; use fewer slots or substreams only.
 - In NVR mode, concurrent viewers hit **one** NVR. Prefer substreams and fewer slots; the NVR’s own session limits still apply.
 
@@ -348,6 +350,6 @@ This is a local viewer, not a network service. Treat the workstation as part of 
 - Copy `cameras.example.toml` to `cameras.toml` (gitignored). On Linux the app writes that file as mode `600`; keep `~/.config/citadel-cctv/` at `700`. On Windows, restrict the folder to your user (`icacls`).
 - Autostart with an explicit path (`rustcams /path/to/cameras.toml`) so a `cameras.toml` a few directories above the binary cannot be picked up by accident.
 - Isolate cameras on their own VLAN. Pin `protocols = "tcp"` in `cameras.toml` if that L2 is not fully trusted (default UDP is sniffable).
-- Leave Debug overlay, stutter-stats.log, and `GST_DEBUG` off on the kiosk.
+- Leave Debug overlay, stutter-stats.log, citadel.log, and `GST_DEBUG` off on the kiosk.
 - Before a release: `cargo audit`. GitHub Releases must not include a real `cameras.toml`.
 

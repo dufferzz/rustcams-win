@@ -1,7 +1,9 @@
 //! In-app log ring buffer. Tee tracing's fmt writer into this + stderr.
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -16,6 +18,8 @@ struct Inner {
     lines: VecDeque<String>,
     cap: usize,
     generation: u64,
+    file: Option<File>,
+    path: Option<PathBuf>,
 }
 
 impl LogBuffer {
@@ -25,6 +29,8 @@ impl LogBuffer {
                 lines: VecDeque::with_capacity(cap.min(DEFAULT_CAP)),
                 cap: cap.max(100),
                 generation: 0,
+                file: None,
+                path: None,
             })),
         }
     }
@@ -37,9 +43,48 @@ impl LogBuffer {
             if g.lines.len() >= g.cap {
                 g.lines.pop_front();
             }
-            g.lines.push_back(line);
+            g.lines.push_back(line.clone());
             g.generation = g.generation.wrapping_add(1);
+            if let Some(file) = g.file.as_mut() {
+                let _ = writeln!(file, "{line}");
+                let _ = file.flush();
+            }
         }
+    }
+
+    /// Append tracing lines to `path` (typically `citadel.log` next to cameras.toml).
+    pub fn attach_file(&self, path: impl AsRef<Path>) {
+        let path = path.as_ref();
+        rotate_log_if_large(path);
+        match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(file) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.file = Some(file);
+                    g.path = Some(path.to_path_buf());
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "could not open log file {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    pub fn detach_file(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.file = None;
+            g.path = None;
+        }
+    }
+
+    pub fn file_logging(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.file.is_some())
     }
 
     pub fn clear(&self) {
@@ -105,4 +150,18 @@ impl Write for BufferWriter {
     fn flush(&mut self) -> io::Result<()> {
         io::stderr().flush()
     }
+}
+
+const LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn rotate_log_if_large(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < LOG_ROTATE_BYTES {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(path, backup);
 }

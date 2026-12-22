@@ -23,9 +23,6 @@ const CU_MEMORYTYPE_DEVICE: u32 = 0x02;
 const CU_MEMORYTYPE_ARRAY: u32 = 0x03;
 const CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD: u32 = 0x02;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static PROBED: AtomicBool = AtomicBool::new(false);
-
 type CuResult = i32;
 type CuDevice = i32;
 type CuContext = *mut c_void;
@@ -94,6 +91,8 @@ struct DrawState {
     u_tint: glow::UniformLocation,
 }
 
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static PROBED: AtomicBool = AtomicBool::new(false);
 static DRIVER: OnceLock<Option<CudaDriver>> = OnceLock::new();
 static GST_CUDA: OnceLock<Option<GstCuda>> = OnceLock::new();
 static DRAW: Mutex<Option<DrawState>> = Mutex::new(None);

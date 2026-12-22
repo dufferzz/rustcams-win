@@ -14,6 +14,7 @@ mod log_buffer;
 mod nvr;
 mod ptz;
 mod redact;
+mod sensors;
 mod stats;
 mod stream;
 mod update;
@@ -66,6 +67,30 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+fn ui_file_log_enabled(config_path: &std::path::Path) -> bool {
+    let ui_path = config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("ui.toml");
+    std::fs::read_to_string(ui_path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|v| v.get("file_log").and_then(|x| x.as_bool()))
+        .unwrap_or(false)
+}
+
+fn log_host_memory() {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let avail_gb = sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+    tracing::info!(
+        ram_total_gb = format!("{total_gb:.1}"),
+        ram_avail_gb = format!("{avail_gb:.1}"),
+        "host memory"
+    );
+}
+
 fn main() -> eframe::Result<()> {
     let log_buffer = LogBuffer::new(2000);
     tracing_subscriber::fmt()
@@ -88,6 +113,25 @@ fn main() -> eframe::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(default_cameras_toml);
     let config_path = config::absolute_path(config_path);
+    let log_path = config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("citadel.log");
+    if ui_file_log_enabled(&config_path) {
+        log_buffer.attach_file(&log_path);
+    }
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0),
+        file_log = log_buffer.file_logging(),
+        log = %log_path.display(),
+        "citadel starting"
+    );
+    log_host_memory();
     match std::env::current_dir() {
         Ok(cwd) => tracing::info!(
             cwd = %cwd.display(),

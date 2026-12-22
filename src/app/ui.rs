@@ -11,7 +11,7 @@ use crate::views::View;
 use eframe::egui;
 use egui::{Color32, Id, Rect, Sense, Vec2};
 use std::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::settings::{clamp_sidebar_controls_height, clamp_sidebar_width, PANEL_BG};
 use super::theme;
@@ -1397,6 +1397,7 @@ impl ViewerApp {
         self.ui_perf.sample_rates();
         self.debug_rows = self.streams.debug_snapshot();
         self.last_debug_sample = Instant::now();
+        self.log_codec_mix();
 
         let gap_max = self
             .debug_rows
@@ -1438,6 +1439,35 @@ impl ViewerApp {
         self.last_debug_log = Instant::now();
     }
 
+    fn log_codec_mix(&mut self) {
+        if self.last_codec_log.elapsed() < std::time::Duration::from_secs(10) {
+            return;
+        }
+        self.last_codec_log = Instant::now();
+        let (h264, h265, sw_h265) = crate::stream::StreamManager::codec_mix(&self.debug_rows);
+        if h264 + h265 == 0 {
+            return;
+        }
+        info!(
+            h264,
+            h265,
+            sw_h265,
+            decode = crate::gst_link::DecodeBackend::resolve(self.decode_backend).as_str(),
+            low_perf = self.low_perf,
+            "codec mix"
+        );
+        if sw_h265 >= 4 && !self.warned_sw_h265 {
+            self.warned_sw_h265 = true;
+            warn!(
+                sw_h265,
+                "software H.265 decode is CPU-heavy; NVDEC or H.264 substreams use less CPU"
+            );
+        }
+        if sw_h265 < 4 {
+            self.warned_sw_h265 = false;
+        }
+    }
+
     fn append_stutter_stats_file(&self) {
         use std::io::Write;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1469,9 +1499,12 @@ impl ViewerApp {
         for row in &self.debug_rows {
             let _ = writeln!(
                 f,
-                "  {id} run={run} {w}x{h} tier={tw}@{tf} out={out:.1} in={inn:.1} stale={st:.1} drop_rate={dr:.1} drop_delta={dd:.1} drop_key={dk:.1} gap_ms={gap} copy_us={cu:.0} dec={dec}",
+                "  {id} run={run} {codec} native={nw}x{nh} {w}x{h} tier={tw}@{tf} out={out:.1} in={inn:.1} stale={st:.1} drop_rate={dr:.1} drop_delta={dd:.1} drop_key={dk:.1} gap_ms={gap} copy_us={cu:.0} dec={dec}",
                 id = row.id,
                 run = row.running,
+                codec = if row.codec.is_empty() { "?" } else { row.codec.as_str() },
+                nw = row.native_width,
+                nh = row.native_height,
                 w = row.width,
                 h = row.height,
                 tw = row.max_width,
@@ -1497,95 +1530,250 @@ impl ViewerApp {
         if !self.debug_overlay {
             return;
         }
-        egui::Window::new("🐛 Perf debug")
-            .default_width(720.0)
-            .default_height(360.0)
-            .vscroll(true)
+        self.stats.refresh_if_due(false);
+
+        let rows = self.debug_rows.clone();
+        let live = rows.iter().filter(|r| r.running && r.error.is_none()).count();
+        let errors = rows.iter().filter(|r| r.error.is_some()).count();
+        let sum_fps: f32 = rows.iter().map(|r| r.fps).sum();
+
+        let mut open = self.debug_overlay;
+        let max_h = (ctx.screen_rect().height() - 24.0).max(280.0);
+        egui::Window::new("Performance monitor")
+            .id(egui::Id::new("performance_monitor"))
+            .open(&mut open)
+            .default_width(1100.0)
+            .default_height(400.0)
+            .min_width(640.0)
+            .min_height(280.0)
+            .max_height(max_h)
+            .resizable(true)
             .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    let spacing = ui.spacing().item_spacing.x;
+                    let gpu_w = 340.0;
+                    let left_w = (ui.available_width() - gpu_w - spacing).max(220.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            perf_chip(
+                                ui,
+                                "UI",
+                                &format!("{:.0} fps", self.ui_perf.ui_fps),
+                                fps_color(self.ui_perf.ui_fps, 30.0),
+                            );
+                            perf_chip(
+                                ui,
+                                "Streams",
+                                &format!("{live}/{}", rows.len()),
+                                if errors > 0 {
+                                    PERF_BAD
+                                } else if live < rows.len() {
+                                    PERF_WARN
+                                } else {
+                                    PERF_OK
+                                },
+                            );
+                            perf_chip(
+                                ui,
+                                "Displayed",
+                                &format!("{sum_fps:.0} fps"),
+                                PERF_OK,
+                            );
+                            perf_chip(
+                                ui,
+                                "CPU",
+                                &format!("{:.0}%", self.stats.cpu_pct),
+                                load_color(self.stats.cpu_pct),
+                            );
+                            perf_chip(
+                                ui,
+                                "App CPU",
+                                &format!("{:.0}%", self.stats.process_cpu_pct),
+                                load_color(self.stats.process_cpu_pct),
+                            );
+                            perf_chip(
+                                ui,
+                                "RAM",
+                                &fmt_gib_pair(self.stats.mem_used_gb, self.stats.mem_total_gb),
+                                load_color(mem_pct(self.stats.mem_used_gb, self.stats.mem_total_gb)),
+                            );
+                            perf_chip(
+                                ui,
+                                "CPU temp",
+                                &fmt_temp(self.stats.cpu_temp_c),
+                                temp_color(self.stats.cpu_temp_c),
+                            )
+                            .on_hover_text(
+                                "CPU temperature. On Windows this needs a sensor source such as HWiNFO.",
+                            );
+                        });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(gpu_w, 58.0),
+                        egui::Layout::left_to_right(egui::Align::TOP),
+                        |ui| {
+                            perf_chip(
+                                ui,
+                                "GPU",
+                                &fmt_opt_pct(self.stats.gpu_pct),
+                                self.stats.gpu_pct.map(load_color).unwrap_or(theme::MUTED),
+                            );
+                            perf_chip(
+                                ui,
+                                "VRAM",
+                                &fmt_opt_gib_pair(self.stats.vram_used_gb, self.stats.vram_total_gb),
+                                match (self.stats.vram_used_gb, self.stats.vram_total_gb) {
+                                    (Some(used), Some(total)) => load_color(mem_pct(used, total)),
+                                    _ => theme::MUTED,
+                                },
+                            );
+                            perf_chip(
+                                ui,
+                                "GPU temp",
+                                &fmt_temp(self.stats.gpu_temp_c),
+                                temp_color(self.stats.gpu_temp_c),
+                            )
+                            .on_hover_text("GPU temperature");
+                        },
+                    );
+                });
+
+                if errors > 0 {
+                    ui.colored_label(
+                        PERF_BAD,
+                        format!("{errors} camera{} reporting an error.", if errors == 1 { "" } else { "s" }),
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Keep the table inside the current window height so the dialog cannot grow every frame.
+                let footer_h = 32.0;
+                let table_h = (ui.available_height() - footer_h).max(80.0);
+                egui::ScrollArea::both()
+                    .id_salt("perf_table")
+                    .auto_shrink([false, false])
+                    .max_height(table_h)
+                    .show(ui, |ui| {
+                        egui::Grid::new("perf_grid")
+                            .striped(true)
+                            .min_col_width(44.0)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                for heading in [
+                                    "Camera",
+                                    "Status",
+                                    "Codec",
+                                    "Decoder",
+                                    "Size",
+                                    "Displayed",
+                                    "Incoming",
+                                    "Stale",
+                                    "FPS cap",
+                                    "Keyframe wait",
+                                    "Gap",
+                                    "Copy",
+                                ] {
+                                    ui.label(
+                                        egui::RichText::new(heading)
+                                            .small()
+                                            .strong()
+                                            .color(theme::MUTED),
+                                    );
+                                }
+                                ui.end_row();
+
+                                for row in &rows {
+                                    let status = if row.error.is_some() {
+                                        ("Error", PERF_BAD)
+                                    } else if row.running {
+                                        ("Live", PERF_OK)
+                                    } else {
+                                        ("Stopped", PERF_WARN)
+                                    };
+                                    ui.label(egui::RichText::new(&row.id).color(theme::TEXT));
+                                    ui.colored_label(status.1, status.0)
+                                        .on_hover_text(row.error.as_deref().unwrap_or("Streaming"));
+                                    let codec = if row.codec.is_empty() {
+                                        "?"
+                                    } else {
+                                        row.codec.as_str()
+                                    };
+                                    ui.colored_label(codec_color(codec), codec);
+                                    ui.label(
+                                        egui::RichText::new(if row.decoder.is_empty() {
+                                            "—"
+                                        } else {
+                                            row.decoder.as_str()
+                                        })
+                                        .small()
+                                        .color(theme::MUTED),
+                                    );
+                                    let size = if row.native_width > 0 {
+                                        format!(
+                                            "{}×{} → {}×{}",
+                                            row.native_width, row.native_height, row.width, row.height
+                                        )
+                                    } else if row.width > 0 {
+                                        format!("{}×{}", row.width, row.height)
+                                    } else {
+                                        "—".into()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(size)
+                                            .small()
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.colored_label(
+                                        fps_vs_target(row.fps, row.max_fps, row.running),
+                                        format!("{:.1}", row.fps),
+                                    );
+                                    ui.label(format!("{:.1}", row.samples_in_fps));
+                                    ui.colored_label(
+                                        rate_warn(row.stale_fps, 1.0, 3.0),
+                                        format!("{:.1}", row.stale_fps),
+                                    );
+                                    ui.colored_label(
+                                        rate_warn(row.drop_rate_fps, 2.0, 6.0),
+                                        format!("{:.1}", row.drop_rate_fps),
+                                    );
+                                    ui.colored_label(
+                                        rate_warn(row.drop_key_fps.max(row.drop_delta_fps), 0.5, 2.0),
+                                        format!("{:.1}", row.drop_key_fps.max(row.drop_delta_fps)),
+                                    );
+                                    ui.colored_label(
+                                        gap_color(row.emit_gap_max_ms),
+                                        format!("{} ms", row.emit_gap_max_ms),
+                                    );
+                                    ui.colored_label(
+                                        copy_color(row.avg_copy_us),
+                                        format!("{:.0} µs", row.avg_copy_us),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "UI {:.1} fps (dt_max {}ms) │ tex {:.1}/s skip {:.1}/s (avg {:.0}µs max {}µs pass_max {}µs) │ D toggles",
-                        self.ui_perf.ui_fps,
-                        self.ui_perf.reported_frame_dt_max_ms,
+                        "Texture upload {:.0}/s · skip {:.0}/s · copy {:.0} µs · UI hitch {} ms",
                         self.ui_perf.upload_fps,
                         self.ui_perf.skip_fps,
                         self.ui_perf.avg_upload_us,
-                        self.ui_perf.reported_upload_us_max,
-                        self.ui_perf.reported_tex_pass_us_max,
+                        self.ui_perf.reported_frame_dt_max_ms,
                     ))
-                    .monospace()
-                    .size(12.0),
+                    .small()
+                    .color(theme::MUTED),
                 );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "logging → {} (every 2s). drop_rate=wall-clock cap, drop_delta=IDR-prefer, gap_ms=worst emit spacing",
-                        self.stutter_log_path.display()
-                    ))
-                    .size(11.0)
-                    .color(Color32::from_rgb(160, 160, 160)),
-                );
-                ui.separator();
-
-                let sum_fps: f32 = self.debug_rows.iter().map(|r| r.fps).sum();
-                let sum_stale: f32 = self.debug_rows.iter().map(|r| r.stale_fps).sum();
-                let sum_mbps: f32 = self.debug_rows.iter().map(|r| r.rgba_mbps).sum();
-                let sum_drop_rate: f32 = self.debug_rows.iter().map(|r| r.drop_rate_fps).sum();
-                let sum_drop_delta: f32 = self.debug_rows.iter().map(|r| r.drop_delta_fps).sum();
-                let gap_max = self
-                    .debug_rows
-                    .iter()
-                    .map(|r| r.emit_gap_max_ms)
-                    .max()
-                    .unwrap_or(0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "streams {} │ out {:.1} fps │ stale {:.1}/s │ drop_rate {:.1} drop_delta {:.1} │ gap_max {}ms │ RGBA {:.1} MiB/s",
-                        self.debug_rows.len(),
-                        sum_fps,
-                        sum_stale,
-                        sum_drop_rate,
-                        sum_drop_delta,
-                        gap_max,
-                        sum_mbps,
-                    ))
-                    .monospace()
-                    .strong(),
-                );
-                ui.add_space(6.0);
-
-                egui::Grid::new("perf_grid")
-                    .striped(true)
-                    .min_col_width(48.0)
-                    .show(ui, |ui| {
-                        ui.label("camera");
-                        ui.label("out");
-                        ui.label("in");
-                        ui.label("stale");
-                        ui.label("d_rate");
-                        ui.label("d_delta");
-                        ui.label("gap");
-                        ui.label("copyµs");
-                        ui.label("dec");
-                        ui.end_row();
-
-                        for row in &self.debug_rows {
-                            ui.label(&row.id);
-                            ui.label(format!("{:.1}", row.fps));
-                            ui.label(format!("{:.1}", row.samples_in_fps));
-                            ui.label(format!("{:.1}", row.stale_fps));
-                            ui.label(format!("{:.1}", row.drop_rate_fps));
-                            ui.label(format!("{:.1}", row.drop_delta_fps));
-                            ui.label(format!("{}", row.emit_gap_max_ms));
-                            ui.label(format!("{:.0}", row.avg_copy_us));
-                            ui.label(if row.decoder.is_empty() {
-                                "?"
-                            } else {
-                                row.decoder.as_str()
-                            });
-                            ui.end_row();
-                        }
-                    });
             });
+        self.debug_overlay = open;
     }
 
     pub(super) fn draw_log_panel(&mut self, ctx: &egui::Context) {
@@ -2422,6 +2610,135 @@ fn sidebar_list_row(ui: &mut egui::Ui, label: &str, accent: Color32) -> bool {
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+const PERF_OK: Color32 = Color32::from_rgb(90, 200, 140);
+const PERF_WARN: Color32 = Color32::from_rgb(255, 186, 92);
+const PERF_BAD: Color32 = Color32::from_rgb(255, 120, 110);
+const PERF_H264: Color32 = Color32::from_rgb(120, 190, 255);
+const PERF_H265: Color32 = Color32::from_rgb(255, 170, 90);
+
+fn perf_chip(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(theme::ELEVATED)
+        .stroke(egui::Stroke::new(1.0_f32, color.linear_multiply(0.55)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(label).small().color(theme::MUTED));
+                ui.label(egui::RichText::new(value).strong().color(color));
+            });
+        })
+        .response
+}
+
+fn fmt_temp(temp: Option<f32>) -> String {
+    temp.map(|t| format!("{t:.0} °C"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn fmt_opt_pct(pct: Option<f32>) -> String {
+    pct.map(|p| format!("{p:.0}%"))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn fmt_gib_pair(used: f64, total: f64) -> String {
+    if total <= 0.0 {
+        "—".into()
+    } else {
+        format!("{used:.1}/{total:.1} GiB")
+    }
+}
+
+fn fmt_opt_gib_pair(used: Option<f64>, total: Option<f64>) -> String {
+    match (used, total) {
+        (Some(used), Some(total)) => fmt_gib_pair(used, total),
+        _ => "—".into(),
+    }
+}
+
+fn mem_pct(used: f64, total: f64) -> f32 {
+    if total <= 0.0 {
+        0.0
+    } else {
+        ((used / total) * 100.0) as f32
+    }
+}
+
+fn temp_color(temp: Option<f32>) -> Color32 {
+    match temp {
+        Some(t) if t >= 90.0 => PERF_BAD,
+        Some(t) if t >= 80.0 => PERF_WARN,
+        Some(_) => PERF_OK,
+        None => theme::MUTED,
+    }
+}
+
+fn fps_color(fps: f32, target: f32) -> Color32 {
+    if fps >= target * 0.85 {
+        PERF_OK
+    } else if fps >= target * 0.55 {
+        PERF_WARN
+    } else {
+        PERF_BAD
+    }
+}
+
+fn fps_vs_target(fps: f32, max_fps: i32, running: bool) -> Color32 {
+    if !running {
+        return PERF_BAD;
+    }
+    let target = max_fps.max(1) as f32;
+    fps_color(fps, target)
+}
+
+fn gap_color(gap_ms: u64) -> Color32 {
+    if gap_ms == 0 || gap_ms <= 220 {
+        PERF_OK
+    } else if gap_ms <= 400 {
+        PERF_WARN
+    } else {
+        PERF_BAD
+    }
+}
+
+fn load_color(pct: f32) -> Color32 {
+    if pct < 70.0 {
+        PERF_OK
+    } else if pct < 90.0 {
+        PERF_WARN
+    } else {
+        PERF_BAD
+    }
+}
+
+fn rate_warn(value: f32, watch: f32, bad: f32) -> Color32 {
+    if value >= bad {
+        PERF_BAD
+    } else if value >= watch {
+        PERF_WARN
+    } else {
+        PERF_OK
+    }
+}
+
+fn copy_color(us: f32) -> Color32 {
+    if us < 1500.0 {
+        PERF_OK
+    } else if us < 4000.0 {
+        PERF_WARN
+    } else {
+        PERF_BAD
+    }
+}
+
+fn codec_color(codec: &str) -> Color32 {
+    match codec {
+        "H264" => PERF_H264,
+        "H265" => PERF_H265,
+        _ => theme::MUTED,
+    }
 }
 
 fn format_download_bytes(n: u64) -> String {
